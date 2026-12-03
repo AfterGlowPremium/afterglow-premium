@@ -503,7 +503,7 @@
     const go = () => { if (HM.stopped) return; if (!HM.raf) HM.raf = requestAnimationFrame(fr); };
     HM.go = go; setTimeout(go, 600); clearInterval(HM.wd); HM.wd = setInterval(go, 1500);   // watchdog: restart the loop if anything stopped it (not after a user tap / slow frame)
   }
-  function relGL(c) { try { const g = c && c._pr && c._pr.gl; const x = g && g.getExtension("WEBGL_lose_context"); if (x && !g.isContextLost()) x.loseContext(); } catch (e) {} }
+  function relGL(c) { try { for (const k of [c, c && c._glOff]) { const g = k && k._pr && k._pr.gl; const x = g && g.getExtension("WEBGL_lose_context"); if (x && !g.isContextLost()) { k._relGL = 1; x.loseContext(); } if (k && k !== c) { k._pr = undefined; } } if (c && c._glOff) c._glOff = null; } catch (e) {} }   // d28zzl: the 3D sky lives on the offscreen canvas (_glOff) — release it too, or iOS runs out of WebGL contexts and loses the live one
   window.__agRelGL = relGL; window.__agHM = HM;
   document.addEventListener("visibilitychange", () => HM.go && HM.go());
   new MutationObserver(() => HM.go && HM.go()).observe(document.body, { attributes: true, attributeFilter: ["class"] });

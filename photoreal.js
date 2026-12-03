@@ -1311,7 +1311,7 @@ void main(){
       if (gl) {
         if (!canvas._prHooked) {
           canvas._prHooked = 1;
-          canvas.addEventListener("webglcontextlost", ev => { ev.preventDefault(); canvas._pr = undefined; g.Photoreal.dead = true; console.warn("Photoreal WebGL context lost — falling back to 2D"); }, false);
+          canvas.addEventListener("webglcontextlost", ev => { ev.preventDefault(); canvas._pr = undefined; if (canvas._relGL) { canvas._relGL = 0; return; } g.Photoreal.dead = true; console.warn("Photoreal WebGL context lost — falling back to 2D"); }, false);
           canvas.addEventListener("webglcontextrestored", () => { g.Photoreal.dead = false; canvas._pr = undefined; try { setup(canvas); } catch (e) {} }, false);
         }
         const pr = gl.createProgram();
@@ -1371,7 +1371,8 @@ void main(){
     gl.uniform1f(U.uMeter, 0);
     const ovc = clamp((Math.max(P.mid, P.low, P.high * 0.6) - 0.5) / 0.45), gy = clamp(P.gray || 0);
     if (U.uOvcT) gl.uniform3fv(U.uOvcT, ovcTint(P.elev));
-    const ex = P.expo != null ? P.expo : meterAsync(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    let ex = P.expo != null ? P.expo : meterAsync(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    if (!(ex > 0) || !isFinite(ex)) ex = (autoExpo(P) > 0 && isFinite(autoExpo(P))) ? autoExpo(P) * 1.5 : 0.4;   // d28zzl: a bad/zero reading must never turn the sky black
     gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); gl.uniform1f(U.uMeter, 0); gl.uniform1f(U.uExpo, ex);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     render.lastExpo = ex;
@@ -1390,8 +1391,8 @@ void main(){
   // d28zzk: a software renderer (SwiftShader / llvmpipe / "Basic Render") JIT-compiles this shader on the main thread for a minute and then draws at <1 fps — page locked, taps dead.
   // No real GPU → use the 2D sky. (?gl=force overrides for testing.)
   function softwareGL(gl) { try { const x = gl.getExtension("WEBGL_debug_renderer_info"), r = String(x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)); g.Photoreal.gpuName = r; return /swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(r); } catch (e) { return false; } }
-  const mcache = {};
-  const mkey = (P, w, h) => [P.rays || 0, P.dog || 0, P.lookYaw || 0, P.lookPitch || 0, P.fovMul || 1, Math.round((P.elev || 0) * 2) / 2, P.high, P.mid, P.low, P.block, P.aod, P.seed, P.water, P.pier, P.shore || 0, P.city || 0, P.bridge || 0, P.midKm || 4.5, P.gap || 0, Math.round((P.chop || 0) * 5)].map(v => typeof v === "number" ? v.toFixed(3) : v).join("|") + "|" + (w / h).toFixed(2);
+  const mcache = {}, ratios = {}; let lastRatio = 0;   // d28zzl: metered/curve exposure ratio per scene (elevation-free), so a not-yet-measured elevation is NEVER shown with the bare (much darker) twilight curve
+  const mkey = (P, w, h, noElev) => [P.rays || 0, P.dog || 0, P.lookYaw || 0, P.lookPitch || 0, P.fovMul || 1, noElev ? 0 : Math.round((P.elev || 0) * 2) / 2, P.high, P.mid, P.low, P.block, P.aod, P.seed, P.water, P.pier, P.shore || 0, P.city || 0, P.bridge || 0, P.midKm || 4.5, P.gap || 0, Math.round((P.chop || 0) * 5)].map(v => typeof v === "number" ? v.toFixed(3) : v).join("|") + "|" + (w / h).toFixed(2);
   function meterFromPixels(px, mw, mh, P) {
     const L = []; for (let i = 0; i < mw * mh; i++) L.push(Math.pow(2, px[i * 4] / 255 * 24 - 16));
     L.sort((a, b) => a - b);
@@ -1414,8 +1415,8 @@ void main(){
   const pending = {};
   function meterAsync(gl, U, w, h, P) {
     const key = mkey(P, w, h); if (mcache[key]) return mcache[key];
-    const curve = autoExpo(P);
-    if (pending[key] || !gl.fenceSync) { if (!gl.fenceSync && !pending[key]) { pending[key] = 1; try { return meter(gl, U, w, h, P); } finally { delete pending[key]; } } return curve; }
+    const curve = autoExpo(P), sk = mkey(P, w, h, true), prov = clamp(curve * (ratios[sk] || lastRatio || 1.5), curve * 0.7, curve * 10);
+    if (pending[key] || !gl.fenceSync) { if (!gl.fenceSync && !pending[key]) { pending[key] = 1; try { return meter(gl, U, w, h, P); } finally { delete pending[key]; } } return prov; }
     try {
       const [mw, mh] = meterPass(gl, U, w, h, P);
       const buf = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.bufferData(gl.PIXEL_PACK_BUFFER, mw * mh * 4, gl.STREAM_READ);
@@ -1426,15 +1427,15 @@ void main(){
       const tick = () => { try {
           if (gl.isContextLost()) { delete pending[key]; return; }
           const r = gl.clientWaitSync(sync, 0, 0);
-          if (r === gl.TIMEOUT_EXPIRED) { if (Date.now() - t0 > 20000) { delete pending[key]; mcache[key] = curve; gl.deleteSync(sync); return; } return setTimeout(tick, 60); }
+          if (r === gl.TIMEOUT_EXPIRED) { if (Date.now() - t0 > 20000) { delete pending[key]; mcache[key] = prov; gl.deleteSync(sync); return; } return setTimeout(tick, 60); }
           const px = new Uint8Array(mw * mh * 4); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
           gl.deleteBuffer(buf); gl.deleteSync(sync);
           const keys = Object.keys(mcache); if (keys.length > 400) delete mcache[keys[0]];
-          mcache[key] = meterFromPixels(px, mw, mh, P); delete pending[key]; tellApp();
-        } catch (e) { delete pending[key]; mcache[key] = curve; console.warn("async meter failed — using twilight curve", e); } };
+          const m = meterFromPixels(px, mw, mh, P); if (!(m > 0) || !isFinite(m)) { mcache[key] = prov; } else { mcache[key] = m; ratios[sk] = lastRatio = clamp(m / Math.max(curve, 1e-6), 0.7, 10); } delete pending[key]; tellApp();
+        } catch (e) { delete pending[key]; mcache[key] = prov; console.warn("async meter failed — using twilight curve", e); } };
       setTimeout(tick, 40);
-    } catch (e) { delete pending[key]; mcache[key] = curve; console.warn("meter unavailable — using twilight curve", e); }
-    return curve;
+    } catch (e) { delete pending[key]; mcache[key] = prov; console.warn("meter unavailable — using twilight curve", e); }
+    return prov;
   }
   function meter(gl, U, w, h, P) {   // synchronous variant (kept for API compatibility / no-fence fallback)
     const key = mkey(P, w, h); if (mcache[key]) return mcache[key];
@@ -1457,5 +1458,5 @@ void main(){
     const pitch = (vfov * (P.hero && P.surf ? 0.04 : P.surf > 1.2 ? 0.09 : 0.17)) * d2r * (P.fovMul || 1) / Math.max(0.2, P.fovMul || 1) + (P.lookPitch || 0) * d2r;
     const camKm = P.heroCam || P.camH || 0.002, dip = Math.sqrt(2 * camKm / 6371);
     return { vfov, pitch, hz: 0.5 + (Math.tan(pitch) + dip / Math.cos(pitch)) / (2 * Math.tan(vfov * d2r / 2)) }; }
-  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, dead: false, supported: () => { try { if (g.Photoreal.dead) return false; if (g.Photoreal._sup === undefined) { const gl = document.createElement("canvas").getContext("webgl2"); g.Photoreal._sup = !!gl && !(softwareGL(gl) && !/[?&]gl=force/.test(location.search)); } return g.Photoreal._sup; } catch (e) { return false; } } };
+  g.Photoreal = { camera, render, meter, meterAsync, _ratios: ratios, setup, autoExpo, hash, dead: false, supported: () => { try { if (g.Photoreal.dead) return false; if (g.Photoreal._sup === undefined) { const gl = document.createElement("canvas").getContext("webgl2"); g.Photoreal._sup = !!gl && !(softwareGL(gl) && !/[?&]gl=force/.test(location.search)); } return g.Photoreal._sup; } catch (e) { return false; } } };
 })(window);

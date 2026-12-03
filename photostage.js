@@ -169,13 +169,23 @@
         const GP = g.PhotoStage.gpu || (g.PhotoStage.gpu = { n: 0, slow: false, est: 0 });
         if (!GP.slow) {
           const full = P.scale || 1; if (GP.n < 2) P.scale = GP.n === 0 ? 0.12 : 0.2;
-          const t0 = performance.now(), okR = g.Photoreal.render(off, P) && blitGL(canvas, off), dt = performance.now() - t0;
+          const t0 = performance.now(); let okR = g.Photoreal.render(off, P) && blitGL(canvas, off); const dt = performance.now() - t0;
           if (okR && GP.n < 2) {
-            GP.n++; if (GP.n === 2) { GP.est = dt / (0.2 * 0.2) * (full * full); if (GP.est > 1500) { GP.slow = true; console.warn("GPU too slow for the 3D sky (est. " + Math.round(GP.est) + " ms/frame) — using the 2D sky"); } }
+            GP.n++; if (GP.n === 2) { GP.est = dt / (0.2 * 0.2) * (full * full); if (GP.est > 3000) { GP.slow = true; console.warn("GPU too slow for the 3D sky (est. " + Math.round(GP.est) + " ms/frame) — using the 2D sky"); } }
             if (GP.n === 1 && dt > 6000) { GP.slow = true; console.warn("GPU warm-up took " + Math.round(dt) + " ms — using the 2D sky"); }
             if (!GP.slow) setTimeout(() => { try { g.__agQueue && g.__agQueue(); } catch (e) {} }, 30);
           } else if (okR && dt > 4000) { GP.slow = true; GP.est = dt; console.warn("3D sky frame took " + Math.round(dt) + " ms — switching to the 2D sky"); }
-          if (okR) { g.PhotoStage.mode = "live"; return Object.assign({ mode: "live" }, lit); }
+          if (okR) {
+            // d28zzl: "never render a black sky". By day/twilight (sun above -4°) a near-black 3D frame is a bug (bad exposure, lost/unready GL), not the night:
+            // sample a few pixels (cheap, every 12th frame and the first 4) and, if black, repaint this frame with the 2D sky; two strikes -> 2D for the session.
+            const BK = g.PhotoStage.blk || (g.PhotoStage.blk = { n: 0, bad: 0 });
+            if (P.elev > -4 && (BK.n++ < 4 || BK.n % 12 === 0)) { try {
+              const c2 = canvas.getContext("2d"), cw = canvas.width, ch = canvas.height; let sum = 0, k = 0;
+              if (c2 && cw > 8 && ch > 8) { for (const [fx, fy] of [[.3, .12], [.5, .2], [.7, .12], [.5, .3], [.2, .25], [.8, .25]]) { const d = c2.getImageData(Math.floor(cw * fx), Math.floor(ch * fy), 1, 1).data; sum += d[0] + d[1] + d[2]; k++; }
+                if (k && sum / (k * 3) < 6) { BK.bad++; console.warn("3D sky came out black (elev " + P.elev.toFixed(1) + ") — repainting with the 2D sky"); if (BK.bad >= 2 && g.Photoreal) g.Photoreal.dead = true; throw new Error("black frame"); } else BK.bad = 0; }
+            } catch (e) { if (/black frame/.test(e && e.message)) { okR = false; } } }
+            if (okR) { g.PhotoStage.mode = "live"; return Object.assign({ mode: "live" }, lit); }
+          }
         }
       } catch (e) { console.warn("Photoreal render failed, using 2D sky", e); if (g.Photoreal) g.Photoreal.dead = true; }
     }

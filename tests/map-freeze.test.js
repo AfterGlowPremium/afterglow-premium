@@ -51,10 +51,10 @@ test('localStorage eviction includes ag_frz snapshots', () => {
   assert.match(read('model.js'), /setTimeout\(\(\) => \{ try \{ localStorage\.setItem\(key, js\)/);
 });
 
-test('build id is d28zzk', () => {
-  assert.match(read('version.json'), /d28zzk/);
-  assert.match(read('index.html'), /AG_BUILD = "d28zzk"/);
-  assert.match(read('app.html'), /AG_BUILD = "d28zzk"/);
+test('build id is d28zzl', () => {
+  assert.match(read('version.json'), /d28zzl/);
+  assert.match(read('index.html'), /AG_BUILD = "d28zzl"/);
+  assert.match(read('app.html'), /AG_BUILD = "d28zzl"/);
 });
 
 test('hero movie cannot swallow taps; the map keeps Leaflet default touch-action (pinch-zoom works)', () => {
@@ -93,4 +93,29 @@ test('a last-resort watchdog and the failure path both go through __agNoSky (no 
 
 test('old forecast is labelled, not passed off as live', () => {
   assert.match(read('app.js'), /d\.old \? ` · <span class="src fb">Old forecast<\/span>/);
+});
+
+test('d28zzl: sky never goes black — unmeasured elevations use the last metered ratio, not the bare twilight curve', () => {
+  const pr = read('photoreal.js');
+  assert.match(pr, /ratios\[sk\] \|\| lastRatio \|\| 1\.5/);            // provisional exposure carries the measured ratio
+  assert.match(pr, /ratios\[sk\] = lastRatio = clamp\(m \/ Math\.max\(curve/);
+  assert.match(pr, /if \(!\(m > 0\) \|\| !isFinite\(m\)\)/);              // a 0/NaN measurement is discarded
+  assert.match(pr, /if \(!\(ex > 0\) \|\| !isFinite\(ex\)\) ex = /);       // final guard before uExpo
+});
+
+test('d28zzl: black-frame safety net repaints with the 2D sky and gives up on 3D after two strikes', () => {
+  const ps = read('photostage.js');
+  assert.match(ps, /3D sky came out black/);
+  assert.match(ps, /BK\.bad >= 2/);
+  assert.match(ps, /P\.elev > -4/);       // real night is allowed to be dark
+});
+
+test('d28zzl: the offscreen WebGL canvas is released on close and does not mark GL dead', () => {
+  assert.match(read('app.js'), /c\._glOff = null/);
+  assert.match(read('app.js'), /_relGL = 1/);
+  assert.match(read('photoreal.js'), /if \(canvas\._relGL\) \{ canvas\._relGL = 0; return; \}/);
+});
+
+test('d28zzl: GPU probe threshold is not a false-positive risk on phones (3 s/frame extrapolated)', () => {
+  assert.match(read('photostage.js'), /GP\.est > 3000/);
 });
