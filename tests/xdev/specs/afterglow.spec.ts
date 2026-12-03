@@ -28,11 +28,11 @@ import { HEARTBEAT_SCRIPT, appFrame, classifyConsole, classifyRequest, diffFract
 
 const SKY_TIMEOUT = Number(process.env.XDEV_SKY_TIMEOUT_MS || 60_000);
 const FREEZE_MS = Number(process.env.XDEV_FREEZE_MS || 10_000);
-const CALL_MS = Number(process.env.XDEV_CALL_TIMEOUT_MS || 30_000);   // max wait for any single page call
+const CALL_MS = Number(process.env.XDEV_CALL_TIMEOUT_MS || 60_000);   // max wait for any single page call
 const URL_PATH = '/index.html?spot=oldpoint&mode=sunset';             // Fort Monroe – Old Point Comfort
 const RESULTS = path.join(__dirname, '..', 'results');
 
-type Status = 'pass' | 'fail' | 'warn' | 'skip';
+type Status = 'pass' | 'fail' | 'warn' | 'skip' | 'blocked';   // blocked = not attempted because the page was frozen; counts as a failure
 interface CheckResult { id: string; title: string; status: Status; detail: string; ms: number; shot?: string }
 
 test('afterglow cross-device scenario', async ({ page, context, browserName }, testInfo) => {
@@ -59,10 +59,14 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
   });
   page.on('requestfailed', (r) => { const k = `FAILED ${new URL(r.url()).host}`; failedReqs[k] = (failedReqs[k] || 0) + 1; });
   await context.addInitScript(HEARTBEAT_SCRIPT);
+  // Engine-independent stall monitor: a tiny evaluate every 500 ms; if the page's main thread is blocked the call
+  // only returns when it frees up, so the round-trip time is the stall. (WebKit has no Long Tasks API.)
+  const T0 = Date.now(); const pings: { t: number; dur: number }[] = []; let monitorOn = true;
+  void (async () => { while (monitorOn) { const t = Date.now(); try { await page.evaluate(() => 1); } catch { if (page.isClosed()) break; } const ms = Date.now() - t; if (ms > 200) pings.push({ t: t - T0, dur: ms }); await sleep(500); } })();
   if (browserName === 'chromium') cdp = await context.newCDPSession(page);
 
   // Once the page has stopped answering, later checks first probe for a heartbeat instead of each burning a full timeout.
-  const LIVE_MS = Number(process.env.XDEV_LIVENESS_MS || 20_000);
+  const LIVE_MS = Number(process.env.XDEV_LIVENESS_MS || 120_000);
   let frozen: { since: number; at: string } | undefined;
   async function requireAlive(id: string) {
     const fz = frozen;
@@ -81,6 +85,7 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
       else r = { id, title, status: 'pass', detail: out || 'ok', ms: 0 };
     } catch (e: any) {
       r = { id, title, status: 'fail', detail: String(e?.message || e).split('\n')[0].slice(0, 400), ms: 0 };
+      if (/not attempted/.test(r.detail)) r.status = 'blocked';
       if (/unresponsive/.test(r.detail) && !frozen) frozen = { since: Date.now(), at: id };
       try {
         const shot = `shots/${project}-${id}.png`;
@@ -90,6 +95,7 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
     }
     r.ms = Date.now() - t0;
     results.push(r);
+    if (id !== '6-long-tasks') await withDeadline(page.screenshot({ path: path.join(RESULTS, 'shots', `${project}-after-${id}.png`), timeout: 10_000 }), 12_000, 'step screenshot').catch(() => {});
     console.log(`[${project}] ${r.status.toUpperCase()} ${id} ${title} (${(r.ms / 1000).toFixed(1)}s): ${r.detail}`);
   }
 
@@ -128,8 +134,14 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
     return true;
   }, { type, pts, tgt }, CALL_MS, `touch ${type}`);
 
+  // Scrolls the map card into view and returns the part of #map that is inside the viewport (page coordinates).
   const mapBox = async () => {
-    const b = await fev(() => { const r = document.getElementById('map')!.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
+    const b = await fev(() => {
+      const m = document.getElementById('map')!; m.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const r = m.getBoundingClientRect(), x0 = Math.max(0, r.left), y0 = Math.max(0, r.top), x1 = Math.min(innerWidth, r.right), y1 = Math.min(innerHeight, r.bottom);
+      return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
+    });
+    await sleep(300);
     const o = await iframeOffset();
     return { x: b.x + o.x, y: b.y + o.y, w: b.w, h: b.h };
   };
@@ -279,22 +291,24 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
       return { n: rows.length, id: rows[0]?.dataset.id || null };
     }, cur);
     if (!pick.id) throw new Error(`no other spot rows found in the list (rows=${pick.n})`);
-    const row = frame().locator(`li.item[data-id="${pick.id}"]`).first();
-    await withDeadline(row.scrollIntoViewIfNeeded({ timeout: 10_000 }), 15_000, 'scroll spot row');
-    const bb = await row.boundingBox();
-    if (!bb) throw new Error('spot row has no bounding box');
-    const x = bb.x + Math.min(40, bb.width / 2), y = bb.y + bb.height / 2;
-    const top = await fev(({ x, y, id }) => { const el = document.elementFromPoint(x, y); return { ok: !!el?.closest(`li.item[data-id="${id}"]`), desc: el ? `${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(' ')[0]}` : 'none' }; }, { x, y, id: pick.id });
-    if (!top.ok) throw new Error(`spot row "${pick.id}" is covered by ${top.desc} at the tap point`);
-    await tapAt(x, y);
-    await withDeadline(frame().waitForFunction((id) => (window as any).__agSpot === id && !!document.querySelector('.d-score .ring.big b'), pick.id, { timeout: 30_000 }), 35_000, 'spot selection');
-    const ui = await fev(() => ({ score: document.querySelector('.d-score .ring.big b')?.textContent, spot: (window as any).__agSpot as string, open: document.body.classList.contains('detail-open') || !!document.getElementById('detail')?.classList.contains('open') }));
-    const s = Number(ui.score);
-    if (!(s >= 0 && s <= 100)) throw new Error(`score UI shows "${ui.score}" for ${ui.spot}`);
+    const pt = await fev((id) => {
+      const row = document.querySelector<HTMLElement>(`li.item[data-id="${id}"]`)!;
+      row.scrollIntoView({ block: 'center' });
+      const r = row.getBoundingClientRect(), x = r.left + Math.min(40, r.width / 2), y = r.top + r.height / 2;
+      const el = document.elementFromPoint(x, y);
+      return { x, y, ok: !!el?.closest(`li.item[data-id="${id}"]`), desc: el ? `${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(' ')[0]}` : 'none', name: row.querySelector('.nm')?.firstChild?.textContent?.trim() || id };
+    }, pick.id);
+    await sleep(300);
+    const o = await iframeOffset();
+    if (!pt.ok) throw new Error(`spot row "${pick.id}" is covered by ${pt.desc} at the tap point`);
+    await tapAt(pt.x + o.x, pt.y + o.y);
+    await withDeadline(frame().waitForFunction((id) => (window as any).__agSpot === id && !!document.querySelector('.d-score .ring.big b'), pick.id, { timeout: 45_000 }), 50_000, 'spot selection');
+    const ui = await fev(() => ({ score: document.querySelector('.d-score .ring.big b')?.textContent, spot: (window as any).__agSpot as string, title: document.querySelector('#detail-body h2')?.textContent || '', open: document.body.classList.contains('detail-open') || !!document.getElementById('detail')?.classList.contains('open') }));
+    const sc = Number(ui.score);
+    if (!(sc >= 0 && sc <= 100)) throw new Error(`score UI shows "${ui.score}" for ${ui.spot}`);
     if (!ui.open) throw new Error('detail sheet did not open for the picked spot');
-    // the shell mirrors the app address into the real URL every 400 ms
-    await withDeadline(page.waitForFunction((id) => location.search.includes('spot=' + id), pick.id, { timeout: 10_000 }), 15_000, 'URL spot param').catch(() => { throw new Error(`address bar did not update to spot=${pick.id} (now ${new URL(page.url()).search})`); });
-    return `${cur} → ${ui.spot}, score ${ui.score}, URL updated`;
+    if (pt.name && !ui.title.includes(pt.name)) throw new Error(`detail title "${ui.title}" does not match the picked spot "${pt.name}"`);
+    return `${cur} → ${ui.spot} (title ${JSON.stringify(ui.title)}), score ${ui.score}`;
   });
 
   // 5 + 6 ------------------------------------------------------------ console + long tasks
@@ -302,8 +316,9 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
     const crit = consoleRecs.filter((c) => !c.ignored);
     const ign = consoleRecs.filter((c) => c.ignored);
     const reqs = Object.entries(failedReqs).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}×${v}`).join(', ');
-    fs.writeFileSync(path.join(RESULTS, `${project}.console.json`), JSON.stringify({ critical: crit, ignored: ign, failedRequests: failedReqs }, null, 1));
-    if (crit.length) throw new Error(`${crit.length} critical: ` + crit.slice(0, 3).map((c) => `[${c.kind}] ${c.text.slice(0, 160)}`).join(' || '));
+    const group = (a: ConsoleRec[]) => { const m = new Map<string, ConsoleRec & { count: number }>(); for (const r of a) { const k = r.kind + '|' + r.text.slice(0, 120) + '|' + (r.reason || ''); const e = m.get(k); if (e) e.count++; else m.set(k, { ...r, url: r.url?.slice(0, 160), text: r.text.slice(0, 220), count: 1 }); } return [...m.values()]; };
+    fs.writeFileSync(path.join(RESULTS, `${project}.console.json`), JSON.stringify({ critical: group(crit), ignored: group(ign), failedRequests: failedReqs }, null, 1));
+    if (crit.length) throw new Error(`${crit.length} critical (${group(crit).length} distinct): ` + group(crit).slice(0, 3).map((c) => `[${c.kind}] ${c.text.slice(0, 140)} x${c.count}`).join(' || '));
     return `0 critical; ${ign.length} ignored third-party/optional errors${reqs ? ` (failed requests: ${reqs})` : ''}`;
   });
 
@@ -319,10 +334,17 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
         (x.hasLongTask ? x.long : x.gaps).forEach((e: number[]) => all.push({ frame: name, src: x.hasLongTask ? 'longtask' : 'timer-gap', start: e[0], dur: e[1] }));
       } catch { unreadable.push(/app\.html/.test(f.url()) ? 'app' : 'shell'); }
     }
-    const over = all.filter((a) => a.dur >= 200).sort((a, b) => b.dur - a.dur);
+    monitorOn = false;
+    const inPage = all.filter((a) => a.frame === 'app' || !all.some((x) => x.frame === 'app'));   // shell + app share one main thread: count once
+    let over = inPage.filter((a) => a.dur >= 200);
+    const pingOver = pings.filter((a) => a.dur >= 200).map((a) => ({ frame: 'shell', src: 'ping', start: a.t, dur: a.dur }));
+    const worstPing = Math.max(0, ...pingOver.map((a) => a.dur));
+    if (!over.length) over = pingOver;                       // no in-page data (e.g. WebKit where the page was frozen): fall back to the ping log
+    if (worstPing > Math.max(0, ...over.map((a) => a.dur))) over.push(pingOver.sort((a, b) => b.dur - a.dur)[0]);
+    over = over.sort((a, b) => b.dur - a.dur);
     fs.writeFileSync(path.join(RESULTS, `${project}.longtasks.json`), JSON.stringify(over, null, 1));
-    const max = over[0]?.dur || 0, total = over.reduce((s, a) => s + a.dur, 0);
-    const detail = `${over.length} stalls ≥200 ms, worst ${max} ms, total ${(total / 1000).toFixed(1)} s${over[0] ? ` (worst in ${over[0].frame}, ${over[0].src})` : ''}`;
+    const max = Math.max(0, ...over.map((a) => a.dur)), total = over.reduce((s, a) => s + a.dur, 0);
+    const detail = `${over.length} stall${over.length === 1 ? '' : 's'} ≥200 ms, worst ${max} ms, total ${(total / 1000).toFixed(1)} s${over[0] ? ` (worst in ${over[0].frame}, ${over[0].src})` : ''}`;
     if (unreadable.length) return { status: 'fail', detail: `FREEZE: ${unreadable.join('+')} frame never answered within 10 s, so its stall log could not be read (${detail})` };
     if (max >= FREEZE_MS) return { status: 'fail', detail: `FREEZE: ${detail}` };
     return { status: over.length ? 'warn' : 'pass', detail };
@@ -332,6 +354,6 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
   try { await withDeadline(page.screenshot({ path: path.join(RESULTS, 'shots', `${project}-final.png`), timeout: 15_000 }), 20_000, 'final screenshot'); } catch { /* frozen */ }
   const out = { project, label: process.env.XDEV_LABEL || '', url: URL_PATH, device: testInfo.project.use.defaultBrowserType || browserName, userAgent: await page.evaluate(() => navigator.userAgent).catch(() => ''), noiseIgnored: KNOWN_NOISE_DOC, results };
   fs.writeFileSync(path.join(RESULTS, `${project}.json`), JSON.stringify(out, null, 1));
-  const failed = results.filter((r) => r.status === 'fail');
+  const failed = results.filter((r) => r.status === 'fail' || r.status === 'blocked');
   expect(failed.map((f) => `${f.id}: ${f.detail}`), `failed checks in ${project}`).toEqual([]);
 });

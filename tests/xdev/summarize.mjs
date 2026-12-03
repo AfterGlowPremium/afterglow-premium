@@ -24,7 +24,7 @@ const side = (project, kind) => { const f = files.find((x) => x.endsWith(`${proj
 const order = expected.length ? expected : Object.keys(projects);
 const checkIds = ['1-sky', '2a-map-tap', '2b-map-pan', '2c-map-pinch', '3-location', '4-waves', '5-console', '6-long-tasks'];
 const short = { '1-sky': '1 sky', '2a-map-tap': '2a tap', '2b-map-pan': '2b pan', '2c-map-pinch': '2c pinch', '3-location': '3 spot', '4-waves': '4 waves', '5-console': '5 console', '6-long-tasks': '6 stalls' };
-const icon = { pass: '✅', fail: '❌', warn: '⚠️', skip: '➖', none: '❓' };
+const icon = { pass: '✅', fail: '❌', warn: '⚠️', skip: '➖', blocked: '🧊', none: '❓' };
 let failed = 0;
 const lines = [];
 lines.push(`## ${title}`, '');
@@ -37,9 +37,9 @@ for (const name of order) {
   if (!p) { failed++; lines.push(`| **${name}** | ` + checkIds.map(() => icon.none).join(' | ') + ' |'); fails.push({ env: name, id: 'all', detail: 'no result file: the job crashed, timed out or never started' }); continue; }
   const by = Object.fromEntries(p.results.map((r) => [r.id, r]));
   lines.push(`| **${name}** | ` + checkIds.map((c) => icon[by[c]?.status || 'none']).join(' | ') + ' |');
-  for (const r of p.results) if (r.status === 'fail') { failed++; fails.push({ env: name, id: r.id, detail: r.detail, shot: r.shot }); }
+  for (const r of p.results) if (r.status === 'fail' || r.status === 'blocked') { failed++; fails.push({ env: name, id: r.id, detail: r.detail, shot: r.shot }); }
 }
-lines.push('', '✅ pass · ⚠️ pass with warning · ❌ fail · ❓ not run', '');
+lines.push('', '✅ pass · ⚠️ pass with warning · ❌ fail · 🧊 not attempted because the page was frozen (counts as failed) · ❓ not run', '');
 if (fails.length) {
   lines.push('### Failures', '', '| Environment | Check | What went wrong |', '|---|---|---|');
   for (const f of fails) lines.push(`| ${f.env} | ${f.id} | ${String(f.detail).replace(/\|/g, '\\|').replace(/\n/g, ' ')} |`);
@@ -54,8 +54,8 @@ lines.push('', '</details>', '');
 const crit = new Map(), ign = new Map();
 for (const name of order) {
   const c = side(name, 'console'); if (!c) continue;
-  for (const r of c.critical) { const k = `${r.kind}: ${r.text}`; crit.set(k, [...(crit.get(k) || []), name]); }
-  for (const r of c.ignored) { const k = `${r.kind}: ${r.reason || ''}`; ign.set(k, (ign.get(k) || 0) + 1); }
+  for (const r of c.critical) { const k = `${r.kind}: ${r.text}`; crit.set(k, [...(crit.get(k) || []), `${name}${r.count > 1 ? ' x' + r.count : ''}`]); }
+  for (const r of c.ignored) { const k = `${r.kind}: ${r.reason || ''}`; ign.set(k, (ign.get(k) || 0) + (r.count || 1)); }
 }
 if (crit.size) { lines.push('### Critical console / request errors', ''); for (const [k, v] of crit) lines.push(`- \`${k.slice(0, 300)}\` — ${[...new Set(v)].join(', ')}`); lines.push(''); }
 if (ign.size) { lines.push('<details><summary>Ignored console noise (known third-party / optional)</summary>', ''); for (const [k, v] of ign) lines.push(`- ${v}× ${k}`); const any = Object.values(projects)[0]; if (any?.noiseIgnored) { lines.push('', 'Ignore rules:'); any.noiseIgnored.forEach((n) => lines.push(`- ${n}`)); } lines.push('', '</details>', ''); }

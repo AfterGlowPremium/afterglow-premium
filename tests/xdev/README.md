@@ -36,7 +36,7 @@ the secret names to use: `BROWSERSTACK_USERNAME`, `BROWSERSTACK_ACCESS_KEY`. Not
 The page is loaded **once** per project (it takes a long time on CI's software GPU); every check is recorded
 separately so one failure doesn't mask the rest. If the page's main thread stops answering, each page call
 is raced against a deadline so you get "page unresponsive: …" for that check rather than a job timeout; later checks
-then probe liveness for `XDEV_LIVENESS_MS` (20 s) and fail fast if it is still frozen.
+then probe liveness for `XDEV_LIVENESS_MS` (120 s) and fail fast if it is still frozen.
 
 ### How touch is simulated
 

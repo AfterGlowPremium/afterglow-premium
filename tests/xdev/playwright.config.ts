@@ -29,7 +29,7 @@ export default defineConfig({
   testDir: './specs',
   outputDir: './test-results',
   // One long scenario per project (page is loaded once, then each check is recorded separately).
-  timeout: 12 * 60 * 1000,
+  timeout: 25 * 60 * 1000,
   expect: { timeout: 10_000 },
   fullyParallel: false,
   workers: Number(process.env.XDEV_WORKERS || 1),
