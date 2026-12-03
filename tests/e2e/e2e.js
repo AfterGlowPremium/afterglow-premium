@@ -44,24 +44,27 @@ async function run(envName, launch, dev, scenario) {
   const c0 = await F.evaluate(() => { const c = __agMap.getCenter(); return [c.lat, c.lng, __agMap.getZoom()]; });
   const mobile = !!dev.hasTouch;
   const cx = ox + box.w / 2, cy = oy + Math.min(box.h * 0.45, 300);
-  if (mobile) { // real touch pan through CDP (Chromium) or touchscreen tap (WebKit)
-    if (envName.startsWith('Chromium')) {
-      const cdp = await ctx.newCDPSession(p);
-      const drag = async (x1, y1, x2, y2) => { await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x1, y: y1 }] }); for (let i = 1; i <= 8; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x1 + (x2 - x1) * i / 8, y: y1 + (y2 - y1) * i / 8 }] }); await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); };
-      await drag(cx, cy, cx - 120, cy + 40); await sleep(500);
-      const c1 = await F.evaluate(() => { const c = __agMap.getCenter(); return [c.lat, c.lng]; }); ck('touch pan moves map', Math.abs(c1[0] - c0[0]) + Math.abs(c1[1] - c0[1]) > 0.01);
+  if (mobile) {
+    const lat0 = c0[0], lng0 = c0[1];
+    const moved = async () => { const c1 = await F.evaluate(() => { const c = __agMap.getCenter(); return [c.lat, c.lng]; }); return Math.abs(c1[0] - lat0) + Math.abs(c1[1] - lng0) > 0.01; };
+    if (envName.startsWith('Chromium')) {   // real CDP multi-touch
+      const cdp = await ctx.newCDPSession(p), tm = ms => new Promise(r => setTimeout(r, ms));
+      const T = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts });
+      await T('touchStart', [{ x: cx, y: cy }]); for (let i = 1; i <= 10; i++) { await T('touchMove', [{ x: cx - 15 * i, y: cy + 4 * i }]); await tm(16); } await T('touchEnd', []); await tm(600);
+      ck('touch pan moves map', await moved());
       const z0 = await F.evaluate(() => __agMap.getZoom());
-      await cdp.send('Input.synthesizePinchGesture', { x: cx, y: cy, scaleFactor: 2.2, relativeSpeed: 400 }); await sleep(900);
+      await T('touchStart', [{ x: cx - 30, y: cy, id: 1 }, { x: cx + 30, y: cy, id: 2 }]); for (let i = 1; i <= 12; i++) { await T('touchMove', [{ x: cx - 30 - 8 * i, y: cy, id: 1 }, { x: cx + 30 + 8 * i, y: cy, id: 2 }]); await tm(16); } await T('touchEnd', []); await tm(900);
       const z1 = await F.evaluate(() => __agMap.getZoom()); ck('pinch zoom-in works', z1 > z0, z0 + '->' + z1);
-      await cdp.send('Input.synthesizePinchGesture', { x: cx, y: cy, scaleFactor: 0.5, relativeSpeed: 400 }); await sleep(900);
+      await T('touchStart', [{ x: cx - 110, y: cy, id: 1 }, { x: cx + 110, y: cy, id: 2 }]); for (let i = 1; i <= 12; i++) { await T('touchMove', [{ x: cx - 110 + 8 * i, y: cy, id: 1 }, { x: cx + 110 - 8 * i, y: cy, id: 2 }]); await tm(16); } await T('touchEnd', []); await tm(900);
       const z2 = await F.evaluate(() => __agMap.getZoom()); ck('pinch zoom-out works', z2 < z1, z1 + '->' + z2);
-    } else {
-      // WebKit has no multi-touch API in Playwright: drag by mouse-touch equivalent and drive pinch through Leaflet's own touch-zoom path
-      await p.touchscreen.tap(cx, cy).catch(() => { });
-      await p.mouse.move(cx, cy); await p.mouse.down(); for (let i = 1; i <= 8; i++) await p.mouse.move(cx - 15 * i, cy + 5 * i); await p.mouse.up(); await sleep(500);
-      const c1 = await F.evaluate(() => { const c = __agMap.getCenter(); return [c.lat, c.lng]; }); ck('drag pan moves map', Math.abs(c1[0] - c0[0]) + Math.abs(c1[1] - c0[1]) > 0.01);
-      const z0 = await F.evaluate(() => __agMap.getZoom()); await F.evaluate(() => __agMap.setZoom(__agMap.getZoom() + 1, { animate: false })); await sleep(300);
-      ck('zoom changes (API; pinch needs a real device)', (await F.evaluate(() => __agMap.getZoom())) > z0);
+    } else {   // WebKit: no multi-touch API in Playwright -> drive Leaflet's own pointer-event path with synthetic touch pointers
+      const syn = (pts, type) => F.evaluate(([pts, type]) => { const el = document.getElementById('map'); pts.forEach(q => { const t = type === 'pointerdown' ? el : document; (type === 'pointerdown' ? el : document.getElementById('map')).dispatchEvent(new PointerEvent(type, { pointerId: q.id, pointerType: 'touch', isPrimary: q.id === 1, clientX: q.x, clientY: q.y, bubbles: true, cancelable: true, buttons: type === 'pointerup' ? 0 : 1 })); }); }, [pts, type]);
+      const lx = box.w / 2, ly = Math.min(box.h * 0.45, 300) + box.y, lx0 = lx + box.x;
+      await syn([{ id: 1, x: lx0, y: ly }], 'pointerdown'); for (let i = 1; i <= 10; i++) { await syn([{ id: 1, x: lx0 - 15 * i, y: ly + 4 * i }], 'pointermove'); await sleep(16); } await syn([{ id: 1, x: lx0 - 150, y: ly + 40 }], 'pointerup'); await sleep(600);
+      ck('touch-pointer pan moves map', await moved());
+      const z0 = await F.evaluate(() => __agMap.getZoom());
+      await syn([{ id: 1, x: lx0 - 30, y: ly }, { id: 2, x: lx0 + 30, y: ly }], 'pointerdown'); for (let i = 1; i <= 12; i++) { await syn([{ id: 1, x: lx0 - 30 - 8 * i, y: ly }, { id: 2, x: lx0 + 30 + 8 * i, y: ly }], 'pointermove'); await sleep(16); } await syn([{ id: 1, x: lx0 - 126, y: ly }, { id: 2, x: lx0 + 126, y: ly }], 'pointerup'); await sleep(900);
+      const z1 = await F.evaluate(() => __agMap.getZoom()); ck('touch-pointer pinch zoom-in works', z1 > z0, z0 + '->' + z1);
       res.touchAction = await F.evaluate(() => getComputedStyle(document.getElementById('map')).touchAction); ck('map touch-action allows Leaflet pinch (none)', res.touchAction === 'none', res.touchAction);
     }
   } else {
