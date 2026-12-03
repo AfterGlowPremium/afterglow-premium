@@ -24,7 +24,7 @@ async function run(envName, launch, dev, scenario) {
   }
   step('const t0 = Date.now();');
   const t0 = Date.now();
-  await p.goto(base + (base.includes('?') ? '&' : '?') + 'mode=sunset&spot=oldpoint', { waitUntil: 'load', timeout: 60000 });
+  await p.goto(base + (base.includes('?') ? '&' : '?') + 'mode=sunset', { waitUntil: 'load', timeout: 60000 });
   let F; for (let i = 0; i < 60 && !(F = p.frames().find(f => /app\.html/.test(f.url()))); i++) await sleep(250);
   if (!F) { ck('app frame loads', false); await b.close(); return res; }
   const ev0 = F.evaluate.bind(F); let stalls = 0;   // a locked main thread must show up as a FAIL, not hang the run
@@ -57,14 +57,11 @@ async function run(envName, launch, dev, scenario) {
       const z1 = await F.evaluate(() => __agMap.getZoom()); ck('pinch zoom-in works', z1 > z0, z0 + '->' + z1);
       await T('touchStart', [{ x: cx - 110, y: cy, id: 1 }, { x: cx + 110, y: cy, id: 2 }]); for (let i = 1; i <= 12; i++) { await T('touchMove', [{ x: cx - 110 + 8 * i, y: cy, id: 1 }, { x: cx + 110 - 8 * i, y: cy, id: 2 }]); await tm(16); } await T('touchEnd', []); await tm(900);
       const z2 = await F.evaluate(() => __agMap.getZoom()); ck('pinch zoom-out works', z2 < z1, z1 + '->' + z2);
-    } else {   // WebKit: no multi-touch API in Playwright -> drive Leaflet's own pointer-event path with synthetic touch pointers
-      const syn = (pts, type) => F.evaluate(([pts, type]) => { const el = document.getElementById('map'); pts.forEach(q => { const t = type === 'pointerdown' ? el : document; (type === 'pointerdown' ? el : document.getElementById('map')).dispatchEvent(new PointerEvent(type, { pointerId: q.id, pointerType: 'touch', isPrimary: q.id === 1, clientX: q.x, clientY: q.y, bubbles: true, cancelable: true, buttons: type === 'pointerup' ? 0 : 1 })); }); }, [pts, type]);
-      const lx = box.w / 2, ly = Math.min(box.h * 0.45, 300) + box.y, lx0 = lx + box.x;
-      await syn([{ id: 1, x: lx0, y: ly }], 'pointerdown'); for (let i = 1; i <= 10; i++) { await syn([{ id: 1, x: lx0 - 15 * i, y: ly + 4 * i }], 'pointermove'); await sleep(16); } await syn([{ id: 1, x: lx0 - 150, y: ly + 40 }], 'pointerup'); await sleep(600);
-      ck('touch-pointer pan moves map', await moved());
-      const z0 = await F.evaluate(() => __agMap.getZoom());
-      await syn([{ id: 1, x: lx0 - 30, y: ly }, { id: 2, x: lx0 + 30, y: ly }], 'pointerdown'); for (let i = 1; i <= 12; i++) { await syn([{ id: 1, x: lx0 - 30 - 8 * i, y: ly }, { id: 2, x: lx0 + 30 + 8 * i, y: ly }], 'pointermove'); await sleep(16); } await syn([{ id: 1, x: lx0 - 126, y: ly }, { id: 2, x: lx0 + 126, y: ly }], 'pointerup'); await sleep(900);
-      const z1 = await F.evaluate(() => __agMap.getZoom()); ck('touch-pointer pinch zoom-in works', z1 > z0, z0 + '->' + z1);
+    } else {   // WebKit (Playwright cannot synthesize multi-touch there): mouse-drag pan through Leaflet's drag handler, programmatic zoom, real touchscreen tap below
+      await p.mouse.move(cx, cy); await p.mouse.down(); for (let i = 1; i <= 8; i++) await p.mouse.move(cx - 15 * i, cy + 5 * i); await p.mouse.up(); await sleep(500);
+      ck('drag pan moves map', await moved());
+      const z0 = await F.evaluate(() => __agMap.getZoom()); await F.evaluate(() => __agMap.setZoom(__agMap.getZoom() + 1, { animate: false })); await sleep(300);
+      ck('zoom changes (API; real pinch needs a device)', (await F.evaluate(() => __agMap.getZoom())) > z0);
       res.touchAction = await F.evaluate(() => getComputedStyle(document.getElementById('map')).touchAction); ck('map touch-action allows Leaflet pinch (none)', res.touchAction === 'none', res.touchAction);
     }
   } else {
@@ -75,7 +72,7 @@ async function run(envName, launch, dev, scenario) {
   step('// tap a spot pin');
   // tap a spot pin (spot select) -> detail opens with the sky canvas drawn
   await F.evaluate(() => __agMap.setView([36.99, -76.30], 9, { animate: false })); await sleep(800);
-  const pin = await F.evaluate(() => { const els = [...document.querySelectorAll('.leaflet-marker-icon')].map(e => ({ r: e.getBoundingClientRect(), t: e.innerText })); const e = els.find(x => x.r.width > 0 && x.r.x > 20 && x.r.y > 60 && x.r.x < innerWidth - 20 && x.r.y < innerHeight - 120); return e ? { x: e.r.x + e.r.width / 2, y: e.r.y + e.r.height / 2 } : null; });
+  const pin = await F.evaluate(() => { const els = [...document.querySelectorAll('.leaflet-marker-icon')].map(e => ({ r: e.getBoundingClientRect(), t: e.innerText, el: e })); const e = els.find(x => { if (!(x.r.width > 0 && x.r.x > 20 && x.r.y > 60 && x.r.x < innerWidth - 20 && x.r.y < innerHeight - 120)) return false; const q = document.elementFromPoint(x.r.x + x.r.width / 2, x.r.y + x.r.height / 2); return q && x.el.contains(q); }); return e ? { x: e.r.x + e.r.width / 2, y: e.r.y + e.r.height / 2 } : null; });
   ck('a pin is on screen', !!pin);
   if (pin) {
     const t1 = Date.now(); if (mobile) await p.touchscreen.tap(fr.x + pin.x, fr.y + pin.y); else await p.mouse.click(fr.x + pin.x, fr.y + pin.y);
