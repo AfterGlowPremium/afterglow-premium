@@ -1,0 +1,152 @@
+name: cross-device
+run-name: cross-device · ${{ github.event.inputs.ref || github.ref_name }}
+
+# Loads Afterglow (Fort Monroe, sunset) in a grid of browser/device emulations and checks that the
+# 3D sky renders, the map takes tap/pan/pinch, spot selection works, waves animate, and the console is clean.
+# Details, limits and how to read the results: tests/xdev/README.md
+#
+#  * push (any branch): tests that exact commit. Workflows only exist on branches that contain this file.
+#  * workflow_dispatch: pick any branch/tag/SHA to test with `ref`. The TESTS always come from the branch the
+#    workflow was dispatched on, the APP comes from `ref`. e.g.
+#       gh workflow run cross-device.yml --ref ci/cross-device -f ref=main
+#       gh workflow run cross-device.yml --ref ci/cross-device -f ref=rollback/last-good
+on:
+  push:
+    branches: ['**']
+    paths-ignore:
+      - 'data/**'        # the satcv auto-refresh commits would otherwise trigger a run every 15 minutes
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or SHA of the app to test (default: the branch this was dispatched on)'
+        required: false
+        default: ''
+      projects:
+        description: 'Comma-separated subset of projects to run (default: all)'
+        required: false
+        default: 'desktop-chrome,android-chrome-pixel7,iphone-15-pro,iphone-se,ipad'
+      sky_timeout_ms:
+        description: 'How long "Reading the sky" may stay up before check 1 fails'
+        required: false
+        default: '60000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xdev-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ALL_PROJECTS: desktop-chrome,android-chrome-pixel7,iphone-15-pro,iphone-se,ipad
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      projects: ${{ steps.m.outputs.projects }}
+      label: ${{ steps.m.outputs.label }}
+    steps:
+      - id: m
+        env:
+          INPUT_PROJECTS: ${{ github.event.inputs.projects }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+        run: |
+          set -euo pipefail
+          projects="${INPUT_PROJECTS:-$ALL_PROJECTS}"
+          # browser engine per project decides which browser gets installed
+          python3 - "$projects" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          engine = {'desktop-chrome': 'chromium', 'android-chrome-pixel7': 'chromium', 'iphone-15-pro': 'webkit', 'iphone-se': 'webkit', 'ipad': 'webkit'}
+          names = [p.strip() for p in sys.argv[1].split(',') if p.strip()]
+          bad = [n for n in names if n not in engine]
+          if bad: sys.exit('unknown project(s): ' + ', '.join(bad))
+          print('matrix=' + json.dumps({'include': [{'project': n, 'engine': engine[n]} for n in names]}))
+          print('projects=' + ','.join(names))
+          PY
+          echo "label=${INPUT_REF:-${GITHUB_REF_NAME}}" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CI: 'true'
+      XDEV_LABEL: ${{ needs.plan.outputs.label }}
+      XDEV_SKY_TIMEOUT_MS: ${{ github.event.inputs.sky_timeout_ms || '60000' }}
+    steps:
+      - name: Checkout tests (the branch this workflow runs on)
+        uses: actions/checkout@v4
+        with:
+          path: tests-src
+      - name: Checkout app under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: tests-src/tests/xdev/package-lock.json
+      - name: Install test dependencies
+        working-directory: tests-src/tests/xdev
+        run: npm ci
+      - name: Install ${{ matrix.engine }}
+        working-directory: tests-src/tests/xdev
+        run: npx playwright install --with-deps ${{ matrix.engine }}
+      - name: App under test
+        run: |
+          echo "app ref: ${{ github.event.inputs.ref || github.sha }}"
+          git -C app log -1 --format='app commit: %h %cI %s'
+          echo "XDEV_APP_DIR=$GITHUB_WORKSPACE/app" >> "$GITHUB_ENV"
+      - name: Run ${{ matrix.project }}
+        working-directory: tests-src/tests/xdev
+        run: npx playwright test --project=${{ matrix.project }}
+      - name: Job summary
+        if: always()
+        working-directory: tests-src/tests/xdev
+        run: node summarize.mjs results --expect ${{ matrix.project }} --title "${{ matrix.project }} · ${{ needs.plan.outputs.label }}" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload results, screenshots and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdev-${{ matrix.project }}
+          path: |
+            tests-src/tests/xdev/results/
+            tests-src/tests/xdev/test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  summary:
+    needs: [plan, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tests-src
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xdev-*
+          path: artifacts
+      - name: Environment x check table
+        run: |
+          set -o pipefail
+          cd tests-src/tests/xdev
+          node summarize.mjs "$GITHUB_WORKSPACE/artifacts" --expect "${{ needs.plan.outputs.projects }}" \
+            --title "Cross-device results · ${{ needs.plan.outputs.label }}" --json "$GITHUB_WORKSPACE/artifacts/summary.json" \
+            | tee "$GITHUB_WORKSPACE/artifacts/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xdev-summary
+          path: |
+            artifacts/summary.md
+            artifacts/summary.json

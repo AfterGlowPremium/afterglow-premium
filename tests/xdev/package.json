@@ -1,0 +1,17 @@
+{
+  "name": "afterglow-xdev-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Cross-device Playwright suite for Afterglow (served statically)",
+  "scripts": {
+    "test": "playwright test",
+    "summary": "node summarize.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "^26.6.11",
+    "@types/pngjs": "^6.0.5",
+    "pngjs": "^7.0.0",
+    "typescript": "^7.0.2"
+  }
+}
