@@ -335,7 +335,7 @@
   }
 
   // ---------- Map ----------
-  const map = window.__agMap = L.map("map", { zoomControl: false, attributionControl: true, minZoom: 4 }).setView([34.5, -77.5], 5);
+  const map = window.__agMap = L.map("map", { zoomControl: false, attributionControl: true, minZoom: 4, tap: false }).setView([34.5, -77.5], 5);
   { const mc = document.getElementById("map"); map.on("movestart zoomstart", () => mc.classList.add("moving")); map.on("moveend zoomend", () => mc.classList.remove("moving")); }   // d14: pause pin animations while panning
   L.control.zoom({ position: "bottomright" }).addTo(map);
   L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", { attribution: "Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors", maxZoom: 16, updateWhenZooming: false, keepBuffer: 3 }).addTo(map);
@@ -455,32 +455,42 @@
   // renderer is destroyed when a spot opens and rebuilt ~300 ms after it closes; black output is detected and retried 3x, then a 2D sky fallback.
   function hmDrop() { if (HM.off) { relGL(HM.off); HM.off = null; } }
   function heroMovie(b) {
-    HM.b = b; const cv = document.getElementById("hero-cv"); if (!cv || !window.PhotoStage) return; HM.fails = 0; HM.twoD = false; hmDrop();
+    HM.b = b; const cv = document.getElementById("hero-cv"); if (!cv || !window.PhotoStage) return; HM.fails = 0; HM.twoD = true; hmDrop();   // d28zvz: map-page hero stays on the 2D renderer so WebGL/shader compile cannot freeze map pinch-zoom; detail view is still photoreal
     if (HM.io) { HM.io.disconnect(); HM.io = null; } HM.paused = false;
     const T = b.ev.timing, a0 = RISE ? (T.civilEnd || T.sunset - 1800) : (T.golden || T.sunset - 2700), a1 = RISE ? (T.golden || T.sunset + 2700) : (T.civilEnd || T.glowEnd || T.sunset + 1800);
     const t0 = Math.min(a0, a1), t1 = Math.max(a0, a1), DUR = 14000; let last = 0, n = 0; const start = performance.now();
-    const fr = now => { HM.raf = 0; if (HM.b !== b || !document.body.contains(cv)) return;
+    const stopHero = () => { HM.stopped = true; HM.halted = true; if (HM.raf) { cancelAnimationFrame(HM.raf); HM.raf = 0; } clearInterval(HM.wd); HM.wd = 0; hmDrop(); };
+    if (!HM.arm) { HM.arm = 1; const halt = () => { if (!HM.stopped) stopHero(); };
+      document.addEventListener("touchstart", halt, { capture: true, passive: true });
+      document.addEventListener("pointerdown", halt, { capture: true, passive: true }); }
+    if (HM.halted) { clearInterval(HM.wd); HM.wd = 0; return; }   // d28zvz: a prior tap or slow frame already stopped the loop — do not restart it when update() re-renders the hero
+    HM.stopped = false;
+    const fr = now => { HM.raf = 0; if (HM.stopped || HM.b !== b || !document.body.contains(cv)) return;
       if (document.body.classList.contains("detail-open")) { hmDrop(); return; }
       if (document.hidden || HM.paused) return;
+      if (last && now - last > 200) { stopHero(); return; }   // d28zvz: a stalled frame means the meter/GPU is blocking gestures — stop
       HM.raf = requestAnimationFrame(fr); if (now - last < 80) return;
       { const r = cv.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight || !r.width) { hmDrop(); return; } }   // off-screen: keep ticking cheaply, no drawing
       last = now;
       const f = ((now - start) % DUR) / DUR, tt = t0 + (t1 - t0) * f, dpr = Math.min(1.5, window.devicePixelRatio || 1), W = Math.max(64, Math.round(cv.clientWidth * dpr)), H = Math.max(40, Math.round(cv.clientHeight * dpr));
       if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
       const c2 = cv.getContext("2d");
+      const tDraw = performance.now();
       try {
         if (HM.twoD || !PhotoStage.live()) { const tmp = HM.tmp || (HM.tmp = document.createElement("canvas")); tmp.width = W; tmp.height = H; Preview.draw(tmp, b.spot, b.ev, tt); c2.drawImage(tmp, 0, 0, W, H); }
         else {
           if (!HM.off) { HM.off = document.createElement("canvas"); }
-          const off = HM.off; PhotoStage.draw(off, b.spot, b.ev, tt, { w: Math.round(W / 1.6), h: Math.round(H / 1.6), fast: 1 });
+          if (HM.expo == null) { const elev = (window.Model && Model.sunPos) ? Model.sunPos(tt, b.spot.lat, b.spot.lng).elev : 0; HM.expo = (window.Photoreal && Photoreal.autoExpo) ? Photoreal.autoExpo({ elev }) : 0.4; }   // d28zvz: never call meter()/readPixels on the hero loop
+          const off = HM.off; PhotoStage.draw(off, b.spot, b.ev, tt, { w: Math.round(W / 1.6), h: Math.round(H / 1.6), fast: 1, lq: 1, expo: HM.expo });
           const g = off._pr && off._pr.gl; if (!g || g.isContextLost()) throw new Error("ctx");
           c2.drawImage(off, 0, 0, W, H);
-          if (++n % 25 === 1) { const d = c2.getImageData(W >> 1, H >> 2, 4, 4).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; if (s / 48 < 4) throw new Error("black"); else HM.fails = 0; }
+          if (n++ === 0) { const d = c2.getImageData(W >> 1, H >> 2, 4, 4).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; if (s / 48 < 4) throw new Error("black"); else HM.fails = 0; }
         }
       } catch (e) { hmDrop(); if (++HM.fails >= 3) HM.twoD = true; }
+      if (performance.now() - tDraw > 200) { stopHero(); return; }
       const el = document.getElementById("hero-t"); if (el) el.textContent = fmtTime(tt, b.tz); };
-    const go = () => { if (!HM.raf) HM.raf = requestAnimationFrame(fr); };
-    HM.go = go; setTimeout(go, 600); clearInterval(HM.wd); HM.wd = setInterval(go, 1500);   // watchdog: restart the loop if anything stopped it
+    const go = () => { if (HM.stopped) return; if (!HM.raf) HM.raf = requestAnimationFrame(fr); };
+    HM.go = go; setTimeout(go, 600); clearInterval(HM.wd); HM.wd = setInterval(go, 1500);   // watchdog: restart the loop if anything stopped it (not after a user tap / slow frame)
   }
   function relGL(c) { try { const g = c && c._pr && c._pr.gl; const x = g && g.getExtension("WEBGL_lose_context"); if (x && !g.isContextLost()) x.loseContext(); } catch (e) {} }
   window.__agRelGL = relGL; window.__agHM = HM;
