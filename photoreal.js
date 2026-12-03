@@ -1282,21 +1282,45 @@ void main(){
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
     return s;
   }
+  function finishSetup(st) {
+    const { gl, pr } = st;
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(pr, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(pr, i); st.U[a.name] = gl.getUniformLocation(pr, a.name); }
+    st.ready = true; return true;
+  }
+  function tellApp() { try { window.dispatchEvent(new Event("ag-sky-ready")); } catch (e) {} if (window.__agQueue) try { window.__agQueue(); } catch (e) {} }
+  function waitReady(canvas, st) {   // poll the async compile; when done, finish setup and ask the app to redraw
+    if (st.polling) return; st.polling = true;
+    const tick = () => { try {
+        if (st.gl.isContextLost() || canvas._pr !== st) { st.polling = false; return; }
+        if (st.gl.getProgramParameter(st.pr, st.ext.COMPLETION_STATUS_KHR)) { st.polling = false; finishSetup(st); tellApp(); return; }
+      } catch (e) { st.polling = false; console.warn("Photoreal compile failed — 2D sky", e); g.Photoreal.dead = true; tellApp(); return; }
+      setTimeout(tick, 80); };
+    setTimeout(tick, 30);
+  }
   function setup(canvas) {
-    if (canvas._pr !== undefined) return canvas._pr;
+    if (canvas._pr && canvas._pr.gl && !canvas._pr.gl.isContextLost()) return canvas._pr;
+    if (canvas._pr) canvas._pr = undefined;   // d28zzj: a lost context was cached forever, so later draws painted a blank canvas
     let st = null;
     try {
       const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
       if (gl) {
+        if (!canvas._prHooked) {
+          canvas._prHooked = 1;
+          canvas.addEventListener("webglcontextlost", ev => { ev.preventDefault(); canvas._pr = undefined; g.Photoreal.dead = true; console.warn("Photoreal WebGL context lost — falling back to 2D"); }, false);
+          canvas.addEventListener("webglcontextrestored", () => { g.Photoreal.dead = false; canvas._pr = undefined; try { setup(canvas); } catch (e) {} }, false);
+        }
         const pr = gl.createProgram();
         gl.attachShader(pr, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(pr, compile(gl, gl.FRAGMENT_SHADER, FS));
-        gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
-        const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-        const loc = gl.getAttribLocation(pr, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-        const U = {}; const n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS);
-        for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(pr, i); U[a.name] = gl.getUniformLocation(pr, a.name); }
-        st = { gl, pr, U };
+        gl.linkProgram(pr);
+        // d28zzk: asking for LINK_STATUS right away blocks the main thread until the (very large) sky shader has compiled — tens of seconds on slow GPUs/iOS.
+        // With KHR_parallel_shader_compile the program is polled instead, and render() reports "not ready" (2D sky) until it is.
+        st = { gl, pr, U: {}, ready: false, ext: gl.getExtension("KHR_parallel_shader_compile") };
+        if (!st.ext) finishSetup(st);
       }
     } catch (e) { console.warn("Photoreal renderer unavailable: " + (e && e.message)); st = null; }
     canvas._pr = st; return st;
@@ -1308,11 +1332,18 @@ void main(){
 
   // params: { elev (deg geometric), sunAzOff (deg), high, mid, low (0..1), block, aod, rh, water, pier, shore, hills, camH (km), seed, wind, lq }
   function render(canvas, P) {
-    const st = setup(canvas); if (!st) return false;
+    let st;
+    try { st = setup(canvas); } catch (e) { return false; }
+    if (!st || !st.gl || st.gl.isContextLost()) { if (canvas) canvas._pr = undefined; return false; }
+    if (!st.ready) { waitReady(canvas, st); return false; }
     const { gl, pr, U } = st;
-    const dpr = P.w ? 1 : Math.min(window.devicePixelRatio || 1, P.dprCap || 2), sc = P.lq ? 0.42 : (P.scale || 1);
+    try {
+    const isiOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const dprCap = Math.min(P.dprCap || 2, isiOS ? 1.25 : 2);
+    const dpr = P.w ? 1 : Math.min(window.devicePixelRatio || 1, dprCap), sc = P.lq ? 0.42 : (P.scale || 1);
     const W = P.w || canvas.clientWidth || 600, H = P.h || canvas.clientHeight || 340;
-    const w = Math.max(64, Math.round(W * dpr * sc)), h = Math.max(48, Math.round(H * dpr * sc));
+    let w = Math.max(64, Math.round(W * dpr * sc)), h = Math.max(48, Math.round(H * dpr * sc));
+    { const maxW = isiOS ? 960 : 2048, maxH = isiOS ? 640 : 2048, s = Math.min(1, maxW / w, maxH / h); if (s < 1) { w = Math.max(64, Math.round(w * s)); h = Math.max(48, Math.round(h * s)); } }   // d28zzj: cap DPR and pixel size on iOS so a 3x phone does not lose the WebGL context
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.viewport(0, 0, w, h); gl.useProgram(pr); if (U.uFast) gl.uniform1f(U.uFast, P.fast ? 1 : 0); if (U.uGray) gl.uniform1f(U.uGray, clamp(P.gray || 0)); if (U.uGlow) { gl.uniform1f(U.uGlow, P.glow != null ? P.glow : 1); gl.uniform1f(U.uUnder, P.under || 0); gl.uniform1f(U.uTops, P.tops || 0); }
     const d2r = Math.PI / 180, e = P.elev * d2r, ea = (P.elev + refr(P.elev)) * d2r, az = (P.sunAzOff || 0) * d2r;
@@ -1340,11 +1371,12 @@ void main(){
     gl.uniform1f(U.uMeter, 0);
     const ovc = clamp((Math.max(P.mid, P.low, P.high * 0.6) - 0.5) / 0.45), gy = clamp(P.gray || 0);
     if (U.uOvcT) gl.uniform3fv(U.uOvcT, ovcTint(P.elev));
-    const ex = P.expo != null ? P.expo : meter(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    const ex = P.expo != null ? P.expo : meterAsync(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
     gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); gl.uniform1f(U.uMeter, 0); gl.uniform1f(U.uExpo, ex);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     render.lastExpo = ex;
     return true;
+    } catch (e) { console.warn("Photoreal.render", e); if (canvas) canvas._pr = undefined; g.Photoreal.dead = true; return false; }
   }
   // d22: diffuse overcast tint by sun elevation: cool lavender-silver by day → faint muted mauve/peach around sunset → blue-gray dusk
   function ovcTint(e) {
@@ -1355,26 +1387,62 @@ void main(){
   }
   // in-camera metering: tiny HDR pass -> expose so the bright part of the sky (90th percentile) sits just under white,
   // the way a photographer exposes a sunset (protect highlights, keep saturation). Blended with a twilight curve.
+  // d28zzk: a software renderer (SwiftShader / llvmpipe / "Basic Render") JIT-compiles this shader on the main thread for a minute and then draws at <1 fps — page locked, taps dead.
+  // No real GPU → use the 2D sky. (?gl=force overrides for testing.)
+  function softwareGL(gl) { try { const x = gl.getExtension("WEBGL_debug_renderer_info"), r = String(x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)); g.Photoreal.gpuName = r; return /swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(r); } catch (e) { return false; } }
   const mcache = {};
-  function meter(gl, U, w, h, P) {
-    const key = [P.rays || 0, P.dog || 0, P.lookYaw || 0, P.lookPitch || 0, P.fovMul || 1, P.elev, P.high, P.mid, P.low, P.block, P.aod, P.seed, P.water, P.pier, P.shore || 0, P.city || 0, P.bridge || 0, P.midKm || 4.5, P.gap || 0, Math.round((P.chop || 0) * 5)].map(v => typeof v === "number" ? v.toFixed(3) : v).join("|") + "|" + (w / h).toFixed(2);
-    if (mcache[key]) return mcache[key];
-    const mw = 64, mh = Math.max(24, Math.round(64 * h / w));
-    gl.viewport(0, 0, mw, mh); gl.uniform2f(U.uRes, mw, mh); gl.uniform1f(U.uMeter, 1); gl.uniform1f(U.uLQ, 0); gl.uniform1f(U.uPixScale, w / mw);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    const px = new Uint8Array(mw * mh * 4); gl.readPixels(0, 0, mw, mh, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    gl.uniform1f(U.uLQ, P.lq ? 1 : 0); gl.uniform1f(U.uPixScale, 1);
+  const mkey = (P, w, h) => [P.rays || 0, P.dog || 0, P.lookYaw || 0, P.lookPitch || 0, P.fovMul || 1, Math.round((P.elev || 0) * 2) / 2, P.high, P.mid, P.low, P.block, P.aod, P.seed, P.water, P.pier, P.shore || 0, P.city || 0, P.bridge || 0, P.midKm || 4.5, P.gap || 0, Math.round((P.chop || 0) * 5)].map(v => typeof v === "number" ? v.toFixed(3) : v).join("|") + "|" + (w / h).toFixed(2);
+  function meterFromPixels(px, mw, mh, P) {
     const L = []; for (let i = 0; i < mw * mh; i++) L.push(Math.pow(2, px[i * 4] / 255 * 24 - 16));
     L.sort((a, b) => a - b);
     const p90 = L[Math.floor(L.length * 0.97)], p50 = L[Math.floor(L.length * 0.5)];
-    meter.dbg = [p90, p50, px[0], px[1], px[(mw*mh-1)*4]];
+    meter.dbg = [p90, p50, px[0], px[1], px[(mw * mh - 1) * 4]];
     const p99 = L[Math.floor(L.length * 0.995)];
     let ex = Math.min(0.8 / Math.max(p90, 1e-5), 1.5 / Math.max(p99, 1e-5));
     ex = Math.min(ex, 0.22 / Math.max(p50, 1e-5) * 3.5);     // don't lift the mid-tones into daylight
     const curve = autoExpo(P);
-    ex = Math.max(curve * 0.7, Math.min(curve * 10, ex));
+    return Math.max(curve * 0.7, Math.min(curve * 10, ex));
+  }
+  function meterPass(gl, U, w, h, P) {   // tiny HDR pass drawn into the corner of the canvas; the real frame overdraws it
+    const mw = 64, mh = Math.max(24, Math.round(64 * h / w));
+    gl.viewport(0, 0, mw, mh); gl.uniform2f(U.uRes, mw, mh); gl.uniform1f(U.uMeter, 1); gl.uniform1f(U.uLQ, 0); gl.uniform1f(U.uPixScale, w / mw);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return [mw, mh];
+  }
+  // d28zzk: blocking readPixels() waits for the GPU to finish the whole queue (and the first-use shader compile) — that is what locked the page for tens of seconds.
+  // Measure ONCE per scene key through a pixel-pack buffer + fence instead; until it lands, use the physical twilight curve (autoExpo) and ask the app to redraw.
+  const pending = {};
+  function meterAsync(gl, U, w, h, P) {
+    const key = mkey(P, w, h); if (mcache[key]) return mcache[key];
+    const curve = autoExpo(P);
+    if (pending[key] || !gl.fenceSync) { if (!gl.fenceSync && !pending[key]) { pending[key] = 1; try { return meter(gl, U, w, h, P); } finally { delete pending[key]; } } return curve; }
+    try {
+      const [mw, mh] = meterPass(gl, U, w, h, P);
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.bufferData(gl.PIXEL_PACK_BUFFER, mw * mh * 4, gl.STREAM_READ);
+      gl.readPixels(0, 0, mw, mh, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.flush();
+      gl.uniform1f(U.uLQ, P.lq ? 1 : 0); gl.uniform1f(U.uPixScale, 1);
+      pending[key] = 1; const t0 = Date.now();
+      const tick = () => { try {
+          if (gl.isContextLost()) { delete pending[key]; return; }
+          const r = gl.clientWaitSync(sync, 0, 0);
+          if (r === gl.TIMEOUT_EXPIRED) { if (Date.now() - t0 > 20000) { delete pending[key]; mcache[key] = curve; gl.deleteSync(sync); return; } return setTimeout(tick, 60); }
+          const px = new Uint8Array(mw * mh * 4); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+          gl.deleteBuffer(buf); gl.deleteSync(sync);
+          const keys = Object.keys(mcache); if (keys.length > 400) delete mcache[keys[0]];
+          mcache[key] = meterFromPixels(px, mw, mh, P); delete pending[key]; tellApp();
+        } catch (e) { delete pending[key]; mcache[key] = curve; console.warn("async meter failed — using twilight curve", e); } };
+      setTimeout(tick, 40);
+    } catch (e) { delete pending[key]; mcache[key] = curve; console.warn("meter unavailable — using twilight curve", e); }
+    return curve;
+  }
+  function meter(gl, U, w, h, P) {   // synchronous variant (kept for API compatibility / no-fence fallback)
+    const key = mkey(P, w, h); if (mcache[key]) return mcache[key];
+    const [mw, mh] = meterPass(gl, U, w, h, P);
+    const px = new Uint8Array(mw * mh * 4); gl.readPixels(0, 0, mw, mh, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    gl.uniform1f(U.uLQ, P.lq ? 1 : 0); gl.uniform1f(U.uPixScale, 1);
     const keys = Object.keys(mcache); if (keys.length > 400) delete mcache[keys[0]];
-    return (mcache[key] = ex);
+    return (mcache[key] = meterFromPixels(px, mw, mh, P));
   }
   // camera exposure that a photographer would pick: meter the sky, keep sunsets slightly under-exposed for saturation
   function autoExpo(P) {
@@ -1389,5 +1457,5 @@ void main(){
     const pitch = (vfov * (P.hero && P.surf ? 0.04 : P.surf > 1.2 ? 0.09 : 0.17)) * d2r * (P.fovMul || 1) / Math.max(0.2, P.fovMul || 1) + (P.lookPitch || 0) * d2r;
     const camKm = P.heroCam || P.camH || 0.002, dip = Math.sqrt(2 * camKm / 6371);
     return { vfov, pitch, hz: 0.5 + (Math.tan(pitch) + dip / Math.cos(pitch)) / (2 * Math.tan(vfov * d2r / 2)) }; }
-  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, supported: () => { try { return !!document.createElement("canvas").getContext("webgl2"); } catch (e) { return false; } } };
+  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, dead: false, supported: () => { try { if (g.Photoreal.dead) return false; if (g.Photoreal._sup === undefined) { const gl = document.createElement("canvas").getContext("webgl2"); g.Photoreal._sup = !!gl && !(softwareGL(gl) && !/[?&]gl=force/.test(location.search)); } return g.Photoreal._sup; } catch (e) { return false; } } };
 })(window);
