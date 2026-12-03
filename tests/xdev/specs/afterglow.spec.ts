@@ -114,11 +114,18 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
   }, undefined, CALL_MS, 'map state');
   const iframeOffset = () => page.evaluate(() => { const r = document.getElementById('app')!.getBoundingClientRect(); return { x: r.left, y: r.top }; });
 
-  const closeDetail = async () => {
-    const open = await fev(() => document.body.classList.contains('detail-open') || document.getElementById('detail')?.classList.contains('open'));
-    if (!open) return;
-    await fev(() => (document.getElementById('detail-close') as HTMLElement | null)?.click());
-    await withDeadline(frame().waitForFunction(() => !document.body.classList.contains('detail-open') && !document.getElementById('detail')?.classList.contains('open'), undefined, { timeout: 10_000 }), 15_000, 'detail close');
+  const isOpen = () => fev(() => document.body.classList.contains('detail-open') || !!document.getElementById('detail')?.classList.contains('open'));
+  const closeDetail = async (lateOpen = false) => {
+    // the spot sheet opens by itself from ?spot= and, on a slow page, may open late: give it a moment, then close and confirm it stays closed
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt || lateOpen) await withDeadline(frame().waitForFunction(() => document.body.classList.contains('detail-open'), undefined, { timeout: attempt ? 2_000 : 20_000 }), 70_000, 'detail open').catch((e) => { if (/unresponsive/.test(e.message)) throw e; });
+      if (!(await isOpen())) return;
+      await fev(() => (document.getElementById('detail-close') as HTMLElement | null)?.click());
+      await withDeadline(frame().waitForFunction(() => !document.body.classList.contains('detail-open'), undefined, { timeout: 15_000 }), 60_000, 'detail close');
+      await sleep(1500);
+      if (!(await isOpen())) return;
+    }
+    throw new Error('detail sheet keeps re-opening / will not close, so the map stays covered');
   };
 
   // Touch/mouse primitives (page coordinates == iframe coordinates + iframe offset, which is 0,0 here)
@@ -127,10 +134,19 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
   // WebKit: build real TouchEvent objects inside the frame (see header). Returns false if TouchEvent isn't constructible.
   const synthTouch = (type: string, pts: { x: number; y: number }[], tgt: { x: number; y: number }) => fev(({ type, pts, tgt }) => {
     const w = window as any;
-    if (typeof w.Touch !== 'function' || typeof w.TouchEvent !== 'function') return false;
     const el = document.elementFromPoint(tgt.x, tgt.y) || document.body;
-    const touches = pts.map((p, i) => new w.Touch({ identifier: i + 1, target: el, clientX: p.x, clientY: p.y, pageX: p.x, pageY: p.y, screenX: p.x, screenY: p.y }));
-    el.dispatchEvent(new w.TouchEvent(type, { touches: type === 'touchend' ? [] : touches, targetTouches: type === 'touchend' ? [] : touches, changedTouches: touches, bubbles: true, cancelable: true, view: window }));
+    const mk = (p: { x: number; y: number }, i: number) => ({ identifier: i + 1, target: el, clientX: p.x, clientY: p.y, pageX: p.x, pageY: p.y, screenX: p.x, screenY: p.y });
+    const end = type === 'touchend';
+    let ev: any;
+    try {   // real Touch/TouchEvent where the engine allows constructing them
+      const touches = pts.map((p, i) => new w.Touch(mk(p, i)));
+      ev = new w.TouchEvent(type, { touches: end ? [] : touches, targetTouches: end ? [] : touches, changedTouches: touches, bubbles: true, cancelable: true, view: window });
+    } catch {   // Playwright's WebKit: "Illegal constructor". Fall back to a plain Event carrying the same fields (Leaflet only reads these)
+      const touches = pts.map(mk);
+      ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(ev, { touches: { value: end ? [] : touches }, targetTouches: { value: end ? [] : touches }, changedTouches: { value: touches } });
+    }
+    el.dispatchEvent(ev);
     return true;
   }, { type, pts, tgt }, CALL_MS, `touch ${type}`);
 
@@ -235,7 +251,7 @@ test('afterglow cross-device scenario', async ({ page, context, browserName }, t
   // 2 ---------------------------------------------------------------- map
   let mapReady = true;
   await check('2a-map-tap', 'tap reaches the map (not covered by an overlay)', async () => {
-    await closeDetail();
+    await closeDetail(true);
     await sleep(800);
     const box = await mapBox();
     const px = box.x + box.w * 0.5, py = box.y + box.h * 0.35;

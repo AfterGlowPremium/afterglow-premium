@@ -1,4 +1,5 @@
 name: cross-device
+run-name: cross-device · ${{ github.event.inputs.ref || github.ref_name }}
 
 # Loads Afterglow (Fort Monroe, sunset) in a grid of browser/device emulations and checks that the
 # 3D sky renders, the map takes tap/pan/pinch, spot selection works, waves animate, and the console is clean.
