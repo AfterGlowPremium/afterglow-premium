@@ -476,13 +476,14 @@
     const fr = now => { HM.raf = 0; if (HM.stopped || HM.b !== b || !document.body.contains(cv)) return;
       if (document.body.classList.contains("detail-open")) { hmDrop(); return; }
       if (document.hidden || HM.paused) return;
+      if (last && now - last > 200) { stopHero(); return; }   // d28zvz: a stalled frame means the meter/GPU is blocking gestures — stop
       HM.raf = requestAnimationFrame(fr); if (now - last < 80) return;
       { const r = cv.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight || !r.width) { hmDrop(); return; } }   // off-screen: keep ticking cheaply, no drawing
       last = now;
-      const tDraw = performance.now();
       const f = ((now - start) % DUR) / DUR, tt = t0 + (t1 - t0) * f, dpr = Math.min(1.5, window.devicePixelRatio || 1), W = Math.max(64, Math.round(cv.clientWidth * dpr)), H = Math.max(40, Math.round(cv.clientHeight * dpr));
       if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
       const c2 = cv.getContext("2d");
+      const tDraw = performance.now();
       try {
         if (HM.twoD || !PhotoStage.live()) { const tmp = HM.tmp || (HM.tmp = document.createElement("canvas")); tmp.width = W; tmp.height = H; Preview.draw(tmp, b.spot, b.ev, tt); c2.drawImage(tmp, 0, 0, W, H); }
         else {
