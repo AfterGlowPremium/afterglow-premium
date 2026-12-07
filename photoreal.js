@@ -1320,23 +1320,29 @@ void main(){
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
     return s;
   }
+  // gl-defer: the map page never touches WebGL. No context, shader compile or probe happens until a spot view opens (Photoreal.enableGL()).
+  // GLS(stage) = optional diagnostics hook (diag build: on-screen + persisted "glstage" so a hard hang shows its last GL step on the next load).
+  let GLOK = false, SUP;
+  const GLS = (s, keep) => { try { g.AGD && g.AGD.gl && g.AGD.gl(s, keep); } catch (e) {} };
   function setup(canvas) {
+    if (!GLOK) return null;   // gate closed: not cached, so the spot view can set up later
     if (canvas._pr !== undefined) return canvas._pr;
     let st = null;
-    try {
+    try { GLS("getContext webgl2", 1);
       const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
       if (gl) {
-        const pr = gl.createProgram();
-        gl.attachShader(pr, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(pr, compile(gl, gl.FRAGMENT_SHADER, FS));
-        gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+        const pr = gl.createProgram(); GLS("compile vertex shader", 1); const vs = compile(gl, gl.VERTEX_SHADER, VS);
+        GLS("compile fragment shader (" + Math.round(FS.length / 1024) + "k)", 1); const fs = compile(gl, gl.FRAGMENT_SHADER, FS);
+        gl.attachShader(pr, vs); gl.attachShader(pr, fs); GLS("linkProgram", 1);
+        gl.linkProgram(pr); GLS("getProgramParameter LINK_STATUS", 1); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr)); GLS("buffers + uniforms", 1);
         const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
         const loc = gl.getAttribLocation(pr, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
         const U = {}; const n = gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS);
         for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(pr, i); U[a.name] = gl.getUniformLocation(pr, a.name); }
-        st = { gl, pr, U };
-      }
-    } catch (e) { console.warn("Photoreal renderer unavailable: " + (e && e.message)); st = null; }
+        st = { gl, pr, U, first: true }; GLS("setup done", 1);
+      } else GLS("getContext returned null", 1);
+    } catch (e) { console.warn("Photoreal renderer unavailable: " + (e && e.message)); GLS("setup error: " + (e && e.message || e).toString().slice(0, 60), 1); st = null; }
     canvas._pr = st; return st;
   }
   const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
@@ -1380,7 +1386,8 @@ void main(){
     if (U.uOvcT) gl.uniform3fv(U.uOvcT, ovcTint(P.elev));
     const ex = P.expo != null ? P.expo : metered(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
     gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); gl.uniform1f(U.uMeter, 0); gl.uniform1f(U.uExpo, ex); if (U.uEV) gl.uniform1f(U.uEV, P.ev != null ? P.ev : (g.__agEV || 0)); if (U.uCon) { const C = P.con || {}; gl.uniform4f(U.uCon, C.pers || 0, C.short || 0, C.ang != null ? C.ang : 0.6, C.spread || 0); if (U.uConW) { const W = C.w; gl.uniform4f(U.uConW, W ? W.dx : 0, W ? W.dz : 0, W ? W.r0 : -1, W ? W.r1 : -1); } }
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (st.first) GLS("first drawArrays", 1); else GLS("draw");
+    gl.drawArrays(gl.TRIANGLES, 0, 3); if (st.first) { st.first = false; GLS("first draw done", 1); }
     render.lastExpo = ex;
     return true;
   }
@@ -1412,7 +1419,7 @@ void main(){
     const mw = 64, mh = Math.max(24, Math.round(64 * h / w));
     gl.viewport(0, 0, mw, mh); gl.uniform2f(U.uRes, mw, mh); gl.uniform1f(U.uMeter, 1); gl.uniform1f(U.uLQ, 0); gl.uniform1f(U.uPixScale, w / mw);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    const px = new Uint8Array(mw * mh * 4); gl.readPixels(0, 0, mw, mh, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    GLS("meter readPixels", 1); const px = new Uint8Array(mw * mh * 4); gl.readPixels(0, 0, mw, mh, gl.RGBA, gl.UNSIGNED_BYTE, px);
     gl.uniform1f(U.uLQ, P.lq ? 1 : 0); gl.uniform1f(U.uPixScale, 1);
     const L = []; for (let i = 0; i < mw * mh; i++) L.push(Math.pow(2, px[i * 4] / 255 * 24 - 16));
     L.sort((a, b) => a - b);
@@ -1439,5 +1446,8 @@ void main(){
     const pitch = (vfov * (P.hero && P.surf ? 0.04 : P.surf > 1.2 ? 0.09 : 0.17)) * d2r * (P.fovMul || 1) / Math.max(0.2, P.fovMul || 1) + (P.lookPitch || 0) * d2r;
     const camKm = P.heroCam || P.camH || 0.002, dip = Math.sqrt(2 * camKm / 6371);
     return { vfov, pitch, hz: 0.5 + (Math.tan(pitch) + dip / Math.cos(pitch)) / (2 * Math.tan(vfov * d2r / 2)) }; }
-  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, supported: () => { try { return !!document.createElement("canvas").getContext("webgl2"); } catch (e) { return false; } } };
+  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, supported: () => { if (!GLOK) return false;   // gl-defer: was a NEW WebGL2 context on every call (PhotoStage.live() runs per frame) — now probed once, released
+      if (SUP === undefined) { GLS("probe webgl2 support", 1); try { const c = document.createElement("canvas").getContext("webgl2"); SUP = !!c; const x = c && c.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); } catch (e) { SUP = false; } }
+      return SUP; },
+    enableGL: () => { GLOK = true; }, get glOn() { return GLOK; } };
 })(window);
