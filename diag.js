@@ -8,13 +8,19 @@
   var secs = [], stats = {};
   function b(tag) { return DBG ? { t: tag, s: performance.now() } : 0; }
   function e(k) { if (!k) return; var n = performance.now(), d = n - k.s, st = stats[k.t] || (stats[k.t] = { n: 0, max: 0, tot: 0 }); st.n++; st.tot += d; if (d > st.max) st.max = d; if (d >= 25) { secs.push([k.s, n, k.t]); if (secs.length > 80) secs.shift(); } }
-  W.AGD = { b: b, e: e, F: F, on: DBG };
+  var glStage = "none (map page: WebGL deferred)", glStageT = 0, bootStage = "start", rendCap = "";
+  var PK = "ag-diag-last", prev = null; try { prev = DBG ? JSON.parse(localStorage.getItem(PK) || "null") : null; } catch (x) {}
+  function persist(hb) { if (!DBG) return; try { localStorage.setItem(PK, JSON.stringify({ at: Date.now(), up: Math.round(performance.now() / 100) / 10, hb: hb, gl: glStage, boot: bootStage, b: W.AG_BUILD, q: location.search.slice(0, 80) })); } catch (x) {} }
+  function gl(s, keep) { if (!DBG) return; glStage = s; glStageT = performance.now(); if (keep) { persist(); if (W.__agDiagFlush) W.__agDiagFlush(); } }
+  function st(s) { if (!DBG) return; bootStage = s; persist(); if (W.__agDiagFlush) W.__agDiagFlush(); }
+  W.AGD = { b: b, e: e, F: F, on: DBG, gl: gl, st: st };
   var oGC = HTMLCanvasElement.prototype.getContext, gls = [], glCreated = 0, glLost = 0, glRestored = 0, glLastLost = "";
   if (DBG || F.nosky) {
     HTMLCanvasElement.prototype.getContext = function (t) {
       if (typeof t === "string" && /webgl/i.test(t)) {
         if (F.nosky) return null;
         var c = oGC.apply(this, arguments);
+        if (c && DBG && !rendCap) { try { var rx = c.getExtension("WEBGL_debug_renderer_info"); rendCap = String(rx ? c.getParameter(rx.UNMASKED_RENDERER_WEBGL) : c.getParameter(c.RENDERER)).slice(0, 60); } catch (x) { rendCap = "?"; } }
         if (c && DBG && typeof WeakRef === "function") { glCreated++; gls.push(new WeakRef(c)); var cv = this;
           cv.addEventListener("webglcontextlost", function () { glLost++; glLastLost = (performance.now() / 1000).toFixed(1) + "s"; }, false);
           cv.addEventListener("webglcontextrestored", function () { glRestored++; }, false); }
@@ -25,7 +31,7 @@
   }
   if (F.nofx) { var st0 = document.createElement("style"); st0.textContent = "*,*::before,*::after{animation:none!important;transition:none!important}"; (document.head || document.documentElement).appendChild(st0); }
   if (!DBG) return;
-  var T0 = performance.now(), BUILD = W.AG_BUILD || "?", errN = 0, rejN = 0, lastErr = "", longMax = 0, longN = 0, hasLT = false, gaps = [], gapN = 0, gapMax = 0, hb = 0, hbLast = T0, hbLate = 0, hbLateN = 0;
+  var T0 = 0, BUILD = W.AG_BUILD || "?", errN = 0, rejN = 0, lastErr = "", longMax = 0, longN = 0, hasLT = false, gaps = [], gapN = 0, gapMax = 0, hb = 0, hbLast = performance.now(), hbLate = 0, hbLateN = 0;
   var lsK = {}, lsN = 0, lsBytes = 0, lsMs = 0, lsMax = 0, lsQuota = 0, lsLast = "", jpN = 0, jpMs = 0, jpMax = 0, jpBig = "", jsN = 0, jsMs = 0, jsMax = 0, jsBig = "";
   var ivN = 0, ivMin = 1e9, toN = 0, fetchN = 0, fetchInfl = 0, fetchSlow = 0, tiles = 0, tileOther = 0, tileBytes = 0, swN = "?", lagMax = 0, lagLast = 0, lagN = 0, evN = { pointerdown: 0, touchstart: 0, touchmove: 0 };
   try { var oSI = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { var s = performance.now(); try { return oSI.apply(this, arguments); } catch (x) { if (/quota/i.test(x && (x.name + x.message))) lsQuota++; lsLast = "ERR " + k.slice(0, 22) + " " + Math.round(String(v).length / 1024) + "k"; throw x; } finally { var d = performance.now() - s; lsN++; lsBytes += String(v).length; var kk = /^ag_frz/.test(k) ? "ag_frz*" : k.slice(0, 26), q = lsK[kk] || (lsK[kk] = [0, 0, 0]); q[0]++; q[1] += String(v).length; q[2] += d; lsMs += d; if (d > lsMax) { lsMax = d; lsLast = k.slice(0, 22) + " " + Math.round(String(v).length / 1024) + "k " + d.toFixed(0) + "ms"; } } }; } catch (x) {}
@@ -54,10 +60,10 @@
   function ms(x) { return Math.round(x) + "ms"; }
   function render() {
     var flags = Object.keys(F).filter(function (k) { return F[k]; }).join(",") || "none", mem = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) + "MB used" : "n/a (iOS hides it)";
-    if (rend === "…" && performance.now() - T0 > 1500) rend = F.nosky ? "disabled (nosky)" : glInfo();
+    rend = F.nosky ? "disabled (nosky)" : rendCap || "no context yet (none is made on the map page)";
     var sec = Object.keys(stats).map(function (k) { var s = stats[k]; return k + " " + s.n + "x max" + Math.round(s.max) + " tot" + Math.round(s.tot); }).join(" | ");
     var t = "BUILD " + BUILD + "  flags: " + flags + "  up " + Math.round((performance.now() - T0) / 1000) + "s\n" +
-      "GL: " + rend + "\nGL ctx alive: " + liveGL() + "  lost:" + glLost + (glLastLost ? "@" + glLastLost : "") + " restored:" + glRestored + "\n" +
+      "glstage: " + glStage + (glStageT ? " @" + ((glStageT - T0) / 1000).toFixed(1) + "s" : "") + "  | boot: " + bootStage + "\n" + (prev ? "PREVIOUS LOAD ended: glstage=" + prev.gl + " boot=" + prev.boot + " up " + prev.up + "s hb " + prev.hb + " (" + Math.round((Date.now() - prev.at) / 1000) + "s ago, " + prev.b + ")\n" : "") + "GL: " + rend + "\nGL ctx alive: " + liveGL() + "  lost:" + glLost + (glLastLost ? "@" + glLastLost : "") + " restored:" + glRestored + "\n" +
       "longest task: " + (hasLT ? ms(longMax) + " (" + longN + " long)" : "n/a (no longtask API) → rAF gaps") + "\n" +
       "rAF gaps>200ms: " + gapN + "  max " + ms(gapMax) + "  hb-late max " + ms(hbLate) + " (" + hbLateN + ")\n" +
       gaps.map(function (g) { return " @" + g.at + "s " + g.ms + "ms " + g.tag; }).join("\n") + (gaps.length ? "\n" : "") +
@@ -69,7 +75,7 @@
       "sections: " + (sec || "-") + "\nnow: " + (active() || "idle");
     bodyEl.textContent = t;
   }
-  function start() { mk(); render(); oSInt.call(W, function () { render(); }, 500);
-    oSInt.call(W, function () { var n = performance.now(), d = n - hbLast - 250; hbLast = n; hb++; if (d > 200 && !document.hidden) { hbLateN++; if (d > hbLate) hbLate = d; } hbEl.textContent = "♥ " + hb + " " + "|/-\\".charAt(hb & 3) + (d > 200 ? " LATE " + Math.round(d) : ""); }, 250); }
+  function start() { mk(); render(); W.__agDiagFlush = function () { try { render(); } catch (x) {} }; oSInt.call(W, function () { render(); }, 500);
+    oSInt.call(W, function () { var n = performance.now(), d = n - hbLast - 250; hbLast = n; hb++; if ((hb & 3) === 0) persist(hb); if (d > 200 && !document.hidden) { hbLateN++; if (d > hbLate) hbLate = d; } hbEl.textContent = "♥ " + hb + " " + "|/-\\".charAt(hb & 3) + (d > 200 ? " LATE " + Math.round(d) : ""); }, 250); }
   if (document.documentElement) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start(); }
 })();
