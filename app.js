@@ -185,6 +185,27 @@
     throw err;
   }
 
+  // nov3-minimal: boot deadline. "Reading the sky…" can never hang: if loadData() has not answered in 14 s (or failed), start from the saved
+  // forecast, else the baked snapshot shipped with the site; the live fetch keeps running and refreshes the screen when it lands.
+  async function loadDataBoot() {
+    const main = loadData(); main.catch(() => {});
+    let tm; const r = await Promise.race([main.then(d => ({ d }), e => ({ e })), new Promise(res => { tm = setTimeout(() => res(null), 14000); })]); clearTimeout(tm);
+    if (r && r.d) return r.d;
+    const sig = SPOTS.map(x => x.id).join("|"), n = SPOTS.length, okB = c => c && c.sig === sig && c.S && c.S.length === n, okD = c => c && c.sig === sig && c.W && c.W.length === n * 3 && c.E && c.E.length === n;
+    const mk = (b, d, x) => Object.assign({ at: Math.min(b.at, d.at), sig, S: b.S, AQ: b.AQ, fcModel: b.fcModel, W: d.W, E: d.E, WF: d.WF }, x);
+    let fb = null;
+    try { const B = lsGet("afterglow-v15-base"), D = lsGet("afterglow-v15-" + MODE); if (okB(B) && okD(D)) fb = mk(B, D, { stale: true }); } catch (e) {}
+    if (!fb) try { const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 6000), v = Math.floor(Date.now() / 600000);
+      const [sb, sd] = await Promise.all(["base", MODE].map(x => fetch(`data/snap-${x}.json?_=${v}`, { signal: ctl.signal }).then(q => { if (!q.ok) throw new Error(q.status); return q.json(); }))); clearTimeout(to);
+      if (okB(sb) && okD(sd)) fb = mk(sb, sd, { snapshot: true }); } catch (e) { console.warn("boot snapshot unavailable", e); }
+    if (!fb) { if (r && r.e) throw r.e;   // nothing saved on this device and the baked snapshot doesn't match the spot list: show the 'Forecast unavailable' screen (no frozen spinner); reload once when the live fetch lands (it saves to cache)
+      main.then(() => { try { if (!sessionStorage.getItem("ag-boot-reload")) { sessionStorage.setItem("ag-boot-reload", "1"); location.reload(); } } catch (e) {} }).catch(() => {});
+      throw new Error("boot deadline: no saved forecast"); }
+    console.warn("boot deadline: starting from " + (fb.snapshot ? "baked snapshot" : "saved forecast"));
+    if (!r) main.then(d2 => { if (state.data && !state.arch && d2) { applyMarine(d2, state.marineW || null); applyNoaa(d2, state.noaa); state.data = d2; archSaveAll(); update(); } }).catch(() => {});
+    return fb;
+  }
+
 
   // ---------- Marine (wave height) for the water surface animation ----------
   // Open-Meteo Marine (ECMWF WAM / NOAA GFS-Wave blend), sampled ~6 km out toward the sun so it's the water you're looking at.
@@ -474,7 +495,7 @@
         if (HM.twoD || !PhotoStage.live()) { const tmp = HM.tmp || (HM.tmp = document.createElement("canvas")); tmp.width = W; tmp.height = H; Preview.draw(tmp, b.spot, b.ev, tt); c2.drawImage(tmp, 0, 0, W, H); }
         else {
           if (!HM.off) { HM.off = document.createElement("canvas"); }
-          const off = HM.off; PhotoStage.draw(off, b.spot, b.ev, tt, { w: Math.round(W / 1.6), h: Math.round(H / 1.6), fast: 1 });
+          const off = HM.off; PhotoStage.draw(off, b.spot, b.ev, tt, { w: Math.round(W / 1.6), h: Math.round(H / 1.6), fast: 1, mq: "h:" + b.spot.id + ":" + b.ev.tSet, mqStep: 2 });
           const g = off._pr && off._pr.gl; if (!g || g.isContextLost()) throw new Error("ctx");
           c2.drawImage(off, 0, 0, W, H);
           if (++n % 25 === 1) { const d = c2.getImageData(W >> 1, H >> 2, 4, 4).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; if (s / 48 < 4) throw new Error("black"); else HM.fails = 0; }
@@ -726,6 +747,7 @@
           if (r.surf) r.off = Math.max(D.off, D.spindrift * 0.9); if (!D.surf) { delete r.surf; delete r.hero; }
           if (r.surf && (D.wind === "onshore" || D.wind === "cross")) { const k = Math.max(0.3, Math.min(1, (cls.kt - 3) / 13)); r.mess = Math.max(r.mess || 0, D.wind === "onshore" ? k : 0.55 * k); r.off = 0; r.caps = Math.max(r.caps || 0, 0.2 + 0.5 * r.mess); r.chop = Math.max(r.chop || 0, 0.4 + 0.4 * r.mess); } }   // v17: barrel only offshore/calm; onshore & cross-shore → crumbly hero wave (no tube), messiness ∝ onshore wind
         if (/[?&]wx=(rain|storm)/.test(location.search)) r.chop = Math.min(1, (r.chop || 0.2) + 0.3);   // rain-pocked surface
+        r.mq = "sv:" + sp.id + ":" + ev.tSet + ":" + SVN + ":" + (turned ? 1 : 0) + ":" + (r.surf ? 1 : 0); r.mqStep = 0;   // nov3-minimal: meter the sky ONCE per spot open, never per frame
         return r; };
       // d23: the 180° Turn renders BOTH water and land behind you with the photoreal shader: real ground (sand / marsh / lawn),
       // the far shore's treeline, houses or dunes lit by the actual sun (front-lit at sunset, backlit at sunrise, diffuse under overcast)
@@ -879,8 +901,9 @@
     if (!window._pvResize) { window._pvResize = true; window.addEventListener("resize", () => { const s2 = $("#scrub"); if (s2 && state.spot) s2.dispatchEvent(new Event("input")); }); }
   }
   window.__agOpenDetail = (id, k) => openDetail(id, k);   // d28za hook for preview-extras (favorites, day switch)
+  let SVN = 0;
   async function openDetail(id, keepScroll) {
-    state.spot = id; window.__agSpot = id;
+    state.spot = id; window.__agSpot = id; if (!keepScroll) SVN++;
     if (!keepScroll) state.turn = false;   // d28z: Sean — every spot opens facing WEST at sunset, EAST at sunrise (the forward view); Face East/West still turns
     const r = state.results.find(x => x.spot.id === id), sp = r.spot, ev = r.ev, s = ev.s, lb = label(ev.score), conf = confidence(state.day), T = ev.timing;
     const el = $("#detail-body"), scroll = el.scrollTop;
@@ -1167,7 +1190,7 @@
   // d25y: the loading screen waits only for the forecast itself; NOAA HRRR overrides + marine join within 1.2 s or are applied when they land
   const nP = loadNoaa(), mP = loadMarine().catch(() => null), soon = p => Promise.race([p, sleep(1200).then(() => undefined)]);
   window.__agT0 = performance.now();
-  loadData().then(async d => { const [N, MW] = await Promise.all([soon(nP), soon(mP)]); return [d, N, MW]; }).then(([d, N, MW]) => {
+  loadDataBoot().then(async d => { const [N, MW] = await Promise.all([soon(nP), soon(mP)]); return [d, N, MW]; }).then(([d, N, MW]) => {
     if (N === undefined) nP.then(N2 => { state.noaa = N2; window.AGNoaa = N2; if (!state.arch && state.data) { applyNoaa(state.data, N2); update(); } });
     if (MW === undefined) mP.then(M2 => { if (state.data && !state.arch) { applyMarine(state.data, M2); update(); } });
     applyMarine(d, MW || null); state.marineW = MW || null; N = N || null; state.noaa = N; window.AGNoaa = N; window.AGDay = () => state.day; applyNoaa(d, N); state.data = d;

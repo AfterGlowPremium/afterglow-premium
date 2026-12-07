@@ -1378,7 +1378,7 @@ void main(){
     gl.uniform1f(U.uMeter, 0);
     const ovc = clamp((Math.max(P.mid, P.low, P.high * 0.6) - 0.5) / 0.45), gy = clamp(P.gray || 0);
     if (U.uOvcT) gl.uniform3fv(U.uOvcT, ovcTint(P.elev));
-    const ex = P.expo != null ? P.expo : meter(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    const ex = P.expo != null ? P.expo : metered(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
     gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); gl.uniform1f(U.uMeter, 0); gl.uniform1f(U.uExpo, ex); if (U.uEV) gl.uniform1f(U.uEV, P.ev != null ? P.ev : (g.__agEV || 0)); if (U.uCon) { const C = P.con || {}; gl.uniform4f(U.uCon, C.pers || 0, C.short || 0, C.ang != null ? C.ang : 0.6, C.spread || 0); if (U.uConW) { const W = C.w; gl.uniform4f(U.uConW, W ? W.dx : 0, W ? W.dz : 0, W ? W.r0 : -1, W ? W.r1 : -1); } }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     render.lastExpo = ex;
@@ -1394,6 +1394,18 @@ void main(){
   // in-camera metering: tiny HDR pass -> expose so the bright part of the sky (90th percentile) sits just under white,
   // the way a photographer exposes a sunset (protect highlights, keep saturation). Blended with a twilight curve.
   const mcache = {};
+  // minimal freeze fix: the 64x24 HDR meter + readPixels is a synchronous GPU stall. Animated callers pass P.mq (a per-spot key) so it is NOT run per frame:
+  //  mqStep>0 : meter once per mqStep° of sun elevation (cached for good), mqStep=0 : meter once per key, then carry the metered/curve ratio to other elevations.
+  const mqc = {};
+  function metered(gl, U, w, h, P) {
+    if (!P.mq) return meter(gl, U, w, h, P);
+    const g0 = mqc[P.mq] || (mqc[P.mq] = {}), step = P.mqStep || 0, b = step ? "b" + Math.round(P.elev / step) : "once", cur = autoExpo(P);
+    if (g0[b] == null) {
+      if (step || !Object.keys(g0).length) { const m = meter(gl, U, w, h, Object.assign({}, P, { elev: P.elev })); g0[b] = m > 0 && isFinite(m) ? m / cur : 1; }
+      else { const ks = Object.keys(g0); g0[b] = g0[ks[ks.length - 1]]; }
+    }
+    return cur * g0[b];
+  }
   function meter(gl, U, w, h, P) {
     const key = [P.con ? P.con.pers + 2 * P.con.short : 0, P.rays || 0, P.dog || 0, P.lookYaw || 0, P.lookPitch || 0, P.fovMul || 1, P.elev, P.high, P.mid, P.low, P.block, P.aod, P.seed, P.water, P.pier, P.shore || 0, P.city || 0, P.bridge || 0, P.midKm || 4.5, P.gap || 0, Math.round((P.chop || 0) * 5)].map(v => typeof v === "number" ? v.toFixed(3) : v).join("|") + "|" + (w / h).toFixed(2);
     if (mcache[key]) return mcache[key];
