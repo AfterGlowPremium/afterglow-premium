@@ -64,6 +64,9 @@
   // (55 spots + 165 path points + AQ), so we share spot data across modes, cache longer, back off on errors,
   // and never dead-end: stale cache -> best-match -> baked NOAA snapshot shipped with the site.
   const sleep = ms => new Promise(res => setTimeout(res, ms));
+  const TG = (tag, f) => function () { const k = window.AGD ? AGD.b(tag) : 0; try { return f.apply(this, arguments); } finally { if (k) AGD.e(k); } };   // diag: time named sync sections (overlay shows max/total + what ran during a stall)
+  const DF = window.AGD ? AGD.F : {};
+  if (DF.fixctx && window.Photoreal && Photoreal.supported) { const _sp = Photoreal.supported; let _sv; Photoreal.supported = () => _sv === undefined ? (_sv = _sp()) : _sv; }   // diag ?fixctx=1: Photoreal.supported() makes a NEW WebGL2 context on every call (PhotoStage.live() runs per frame) — memoize it
   // d23r: two anti-solar points per spot (10 + 30 km) merged into one series: rain/showers anywhere 5–40 km opposite the sun count
   // (Virginia Beach Oct 17: ocean showers east at sunset, the single 12 km point was dry → no rainbow flag). Keeps E length = spots.
   function mergeE(A) {
@@ -361,10 +364,10 @@
   const map = window.__agMap = L.map("map", { zoomControl: false, attributionControl: true, minZoom: 4 }).setView([34.5, -77.5], 5);
   { const mc = document.getElementById("map"); map.on("movestart zoomstart", () => mc.classList.add("moving")); map.on("moveend zoomend", () => mc.classList.remove("moving")); }   // d14: pause pin animations while panning
   L.control.zoom({ position: "bottomright" }).addTo(map);
-  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", { attribution: "Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors", maxZoom: 16, updateWhenZooming: false, keepBuffer: 3 }).addTo(map);
+  if (!DF.nomap) L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", { attribution: "Tiles © Esri — Esri, HERE, Garmin, © OpenStreetMap contributors", maxZoom: 16, updateWhenZooming: false, keepBuffer: 3 }).addTo(map);
   map.createPane("labels"); map.getPane("labels").style.zIndex = 450; map.getPane("labels").style.pointerEvents = "none";
-  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { pane: "labels", maxZoom: 16, updateWhenZooming: false, keepBuffer: 3 }).addTo(map);
-  const overlays = {
+  if (!DF.nomap) L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { pane: "labels", maxZoom: 16, updateWhenZooming: false, keepBuffer: 3 }).addTo(map);
+  const overlays = DF.nomap ? {} : {
     vis: L.tileLayer(Sat.tileUrl("vis"), { opacity: 0.7, attribution: "GOES-East via Iowa Env. Mesonet", maxNativeZoom: 8, updateWhenZooming: false }),
     cirrus: L.tileLayer(Sat.tileUrl("cirrus"), { opacity: 0.7, attribution: "GOES-East via Iowa Env. Mesonet", maxNativeZoom: 8, updateWhenZooming: false }),
     ir: L.tileLayer(Sat.tileUrl("ir"), { opacity: 0.6, attribution: "GOES-East via Iowa Env. Mesonet", maxNativeZoom: 8, updateWhenZooming: false }),
@@ -427,7 +430,8 @@
   // ---------- Render ----------
   // d25j: one chronological day row — past days (lazy replay, scores fill in) to the LEFT of Tonight/Today, live days to the right.
   // On load the row scrolls so Tonight is the first visible card; swipe right to see past days. Tapping a past card swaps in that day's replay.
-  const bestOf = (D, i) => Math.max(...SPOTS.map((sp, k) => evaluate(sp, D.S[k], [D.W[k * 3], D.W[k * 3 + 1], D.W[k * 3 + 2], D.WF && D.WF[k]], D.E[k], i, D.AQ && D.AQ[k]).score));
+  let bestOf = (D, i) => Math.max(...SPOTS.map((sp, k) => evaluate(sp, D.S[k], [D.W[k * 3], D.W[k * 3 + 1], D.W[k * 3 + 2], D.WF && D.WF[k]], D.E[k], i, D.AQ && D.AQ[k]).score));
+  bestOf = TG("data:bestOf", bestOf);
   const pastBest = {};
   function renderDays() {
     const L = state.arch ? state.live.data : state.data, S0 = L.S[0], card = (cls, attr, d1, d2, sc) => {
@@ -460,6 +464,7 @@
   }
   function renderHero(list) {
     const b = list[0]; if (!b) return;
+    if (DF.nohero) { const h = $("#hero"); if (h) { h.innerHTML = ""; h.onclick = null; h.style.display = "none"; } return; }   // diag ?nohero=1: no hero card at all
     const lb = label(b.ev.score), conf = confidence(state.day);
     $("#hero").innerHTML = `
       <div class="hero-movie" title="Tap to open ${b.spot.name}"><canvas id="hero-cv"></canvas><div class="hm-cap"><b>${b.spot.name}</b><span>${b.ev.score} · ${lb.t}</span></div><div class="hm-t" id="hero-t"></div></div>
@@ -478,6 +483,7 @@
   // renderer is destroyed when a spot opens and rebuilt ~300 ms after it closes; black output is detected and retried 3x, then a 2D sky fallback.
   function hmDrop() { if (HM.off) { relGL(HM.off); HM.off = null; } }
   function heroMovie(b) {
+    if (DF.nosky) return;   // diag ?nosky=1: no hero loop
     HM.b = b; const cv = document.getElementById("hero-cv"); if (!cv || !window.PhotoStage) return; HM.fails = 0; HM.twoD = false; hmDrop();
     if (HM.io) { HM.io.disconnect(); HM.io = null; } HM.paused = false;
     const T = b.ev.timing, a0 = RISE ? (T.civilEnd || T.sunset - 1800) : (T.golden || T.sunset - 2700), a1 = RISE ? (T.golden || T.sunset + 2700) : (T.civilEnd || T.glowEnd || T.sunset + 1800);
@@ -487,7 +493,7 @@
       if (document.hidden || HM.paused) return;
       HM.raf = requestAnimationFrame(fr); if (now - last < 80) return;
       { const r = cv.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight || !r.width) { hmDrop(); return; } }   // off-screen: keep ticking cheaply, no drawing
-      last = now;
+      last = now; const _hk = window.AGD ? AGD.b("hero") : 0;
       const f = ((now - start) % DUR) / DUR, tt = t0 + (t1 - t0) * f, dpr = Math.min(1.5, window.devicePixelRatio || 1), W = Math.max(64, Math.round(cv.clientWidth * dpr)), H = Math.max(40, Math.round(cv.clientHeight * dpr));
       if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
       const c2 = cv.getContext("2d");
@@ -501,7 +507,7 @@
           if (++n % 25 === 1) { const d = c2.getImageData(W >> 1, H >> 2, 4, 4).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; if (s / 48 < 4) throw new Error("black"); else HM.fails = 0; }
         }
       } catch (e) { hmDrop(); if (++HM.fails >= 3) HM.twoD = true; }
-      const el = document.getElementById("hero-t"); if (el) el.textContent = fmtTime(tt, b.tz); };
+      const el = document.getElementById("hero-t"); if (el) el.textContent = fmtTime(tt, b.tz); if (_hk) AGD.e(_hk); };
     const go = () => { if (!HM.raf) HM.raf = requestAnimationFrame(fr); };
     HM.go = go; setTimeout(go, 600); clearInterval(HM.wd); HM.wd = setInterval(go, 1500);   // watchdog: restart the loop if anything stopped it
   }
@@ -1190,6 +1196,10 @@
   // d25y: the loading screen waits only for the forecast itself; NOAA HRRR overrides + marine join within 1.2 s or are applied when they land
   const nP = loadNoaa(), mP = loadMarine().catch(() => null), soon = p => Promise.race([p, sleep(1200).then(() => undefined)]);
   window.__agT0 = performance.now();
+  // diag: name the sync sections that could stall the map page (no behaviour change; no-ops unless ?debug=1)
+  update = TG("data:update", update); compute = TG("data:compute", compute); renderDays = TG("data:renderDays", renderDays); renderList = TG("data:renderList", renderList);
+  renderMarkers = TG("map:renderMarkers", renderMarkers); archSaveAll = TG("data:archSaveAll", archSaveAll); archViewed = TG("data:archViewed", archViewed);
+  if (window.AGD && AGD.on && window.PhotoStage) { const _pd = PhotoStage.draw; PhotoStage.draw = function () { const k = AGD.b(document.body.classList.contains("detail-open") ? "spot-sky" : "hero-draw"); try { return _pd.apply(this, arguments); } finally { AGD.e(k); } }; }
   loadDataBoot().then(async d => { const [N, MW] = await Promise.all([soon(nP), soon(mP)]); return [d, N, MW]; }).then(([d, N, MW]) => {
     if (N === undefined) nP.then(N2 => { state.noaa = N2; window.AGNoaa = N2; if (!state.arch && state.data) { applyNoaa(state.data, N2); update(); } });
     if (MW === undefined) mP.then(M2 => { if (state.data && !state.arch) { applyMarine(state.data, M2); update(); } });
