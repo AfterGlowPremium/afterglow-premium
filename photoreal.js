@@ -5,6 +5,11 @@
 // ocean that reflects the rendered sky with a sun glitter path, filmic tone mapping, lens glare and film grain.
 // Every input is a forecast number from the app (HRRR/GOES/METAR-driven where available).
 (function (g) {
+  // ios-light (d28zzq): device-aware renderer. iOS (any iPhone/iPad/iPod UA, or iPadOS "Macintosh" + touch) gets a lighter path:
+  // ONE shared WebGL context for the whole page (views blit from it), no support probe, lower render scale, fewer cloud octaves,
+  // shorter surf march, one meter per spot open, and a permanent 2D fallback after a context loss. ?device=ios / ?device=full override.
+  const IOS = (() => { try { const q = new URLSearchParams(location.search).get("device"); if (q === "ios") return true; if (q === "full") return false;
+    const ua = navigator.userAgent || ""; return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1); } catch (e) { return false; } })();
   const VS = `#version 300 es
 in vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
 
@@ -80,9 +85,15 @@ float vn(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f*f*f*(f*(f*6.-15.)+
 float fbm(vec2 p, float fp, int oct){
   float s = 0., a = .5, w = 0., l = 1.;
   mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+#ifdef AG_IOS
+  oct = min(oct, 3);   // ios-light: fewer noise octaves on iPhone
+#endif
   for (int i = 0; i < 8; i++){
     if (i >= oct) break;
     float k = 1. - smoothstep(.25, .6, fp / l);
+#ifdef AG_IOS
+    if (k <= 0.) { s += a * .5; w += a; p = m * p + 3.1; a *= .5; l *= .5; continue; }   // same value, skips the dead noise lookup
+#endif
     s += a * k * vn(p) + a * (1. - k) * .5; w += a;
     p = m * p + 3.1; a *= .5; l *= .5;
   }
@@ -864,7 +875,12 @@ void main(){
   vec3 ro = vec3(0., R0 + uCamH, 0.);
   vec3 col; vec3 T;
   float sunVis = cloudTowardSun(ro, uSunA) * (1. - uGray);   // d16: blocked sun → no direct light anywhere (no glints, lit lips, spindrift glow, sun disk)
-  vec3 sunAtm; { vec3 tmp; skyRay(ro, uSunA, .004, false, tmp); sunAtm = sunT(ro, uSunA); }
+  vec3 sunAtm;
+#ifdef AG_IOS
+  sunAtm = sunT(ro, uSunA);   // ios-light: the skyRay here was computed and thrown away
+#else
+  { vec3 tmp; skyRay(ro, uSunA, .004, false, tmp); sunAtm = sunT(ro, uSunA); }
+#endif
 
   // horizon geometry
   float dip = -sqrt(2.*uCamH/R0);
@@ -1040,7 +1056,9 @@ void main(){
     // muted grayer water, glitter = wide scattered sparkle field · 20+ whitecaps (uCaps). Rough water blurs/darkens/desaturates the environment reflection (Fresnel-weighted).
     float rgh = smoothstep(.12, .7, uChop);
     float wpat = fbm(wp * vec2(.9, 2.6) + vec2(uPhase * .4, -uPhase), fpW * 2.6, 4);
+#ifndef AG_IOS
     if (rgh > .01) { vec3 rBlur = skyRay(ro, normalize(vec3(rr.x, max(.02, rr.y * .5 + .03), rr.z)), .35, false, Tr); refl = mix(refl, rBlur, rgh * .85); }
+#endif
     refl = mix(refl, vec3(dot(refl, vec3(.3, .59, .11))), rgh * .55) * mix(1., .55 + .7 * wpat, smoothstep(.2, .55, uChop));
     float sprk = step(.7 - .25 * rgh, fbm(wp * vec2(6., 14.) + uPhase * 3., fpW * 14., 3));
     glit = mix(glit, glit * sprk * 2.2, rgh * .8);
@@ -1079,7 +1097,11 @@ void main(){
   // ---------- DRAFT: breaking surf rendered as geometry (faces stand up above the eye-level water line) ----------
   if (uSurf > .05 && uWater > .5 && rd.y < .03 && rd.y > -.6){
     float camM = uCamH * 1000., t = 4., hitT = -1., sprayA = 0., lipHit = 0., lipU = 0.;
-    for (int i = 0; i < 180; i++){ if (uFast > .5 && i >= 130) break;   // d14: shorter march only when the phone can't hold 30 fps
+    for (int i = 0; i < 180; i++){ if (uFast > .5 && i >= 130) break;
+#ifdef AG_IOS
+      if (i >= 80) break;   // ios-light: shorter surf march
+#endif
+   // d14: shorter march only when the phone can't hold 30 fps
       vec3 p = rd * t; float h = -camM + surfH(p.xz), dy = p.y - h;
       // curling lip: a thin sheet thrown forward from the crest over the pocket, only on the pitching section by the peel front
       { float x = surfX(p.xz), d = -p.z, sec = surfSec(p.xz), brk = smoothstep(110., 40., d) * sec * smoothstep(.35, 1.7, uSurf), fw = mix(.1, .022, brk);
@@ -1171,6 +1193,10 @@ void main(){
   if (uHero > .5 && uSurf > .2 && uWater > .5 && rd.y < .12 + .33 * min(1., gK - 1.) && rd.y > -.5){
     float camM = uCamH * 1000. / gK, t = 1. / gK, ht = -1., mat = 0., spr = 0., fDen = 0., fY = 0., inT = 0.; vec4 inf;
     for (int i = 0; i < 140; i++){ if (uFast > .5 && i >= 105) break;
+#ifdef AG_IOS
+      if (i >= 90) break;   // ios-light: shorter hero-wave march
+#endif
+
       vec3 p = rd * t; float m; vec4 I; float d = heroSDF(p, camM, m, I);
       if (d < .004 + t * .0006){ ht = t; mat = m; inf = I; break; }
       // spindrift: fine mist trailing back (away from camera) off the unbroken crest, length/density with offshore wind
@@ -1332,7 +1358,7 @@ void main(){
       const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
       if (gl) {
         const pr = gl.createProgram(); GLS("compile vertex shader", 1); const vs = compile(gl, gl.VERTEX_SHADER, VS);
-        GLS("compile fragment shader (" + Math.round(FS.length / 1024) + "k)", 1); const fs = compile(gl, gl.FRAGMENT_SHADER, FS);
+        GLS("compile fragment shader (" + Math.round(FS.length / 1024) + "k)", 1); const fs = compile(gl, gl.FRAGMENT_SHADER, IOS ? FS.replace("precision highp float;", "precision highp float;\n#define AG_IOS 1") : FS);
         gl.attachShader(pr, vs); gl.attachShader(pr, fs); GLS("linkProgram", 1);
         gl.linkProgram(pr); GLS("getProgramParameter LINK_STATUS", 1); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr)); GLS("buffers + uniforms", 1);
         const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
@@ -1351,10 +1377,25 @@ void main(){
   const refr = e => e < -1.6 ? 0 : 1.02 / Math.tan((e + 10.3 / (e + 5.11)) * Math.PI / 180) / 60;
 
   // params: { elev (deg geometric), sunAzOff (deg), high, mid, low (0..1), block, aod, rh, water, pier, shore, hills, camH (km), seed, wind, lq }
+  // ios-light: one shared GL canvas; every view (spot, keyframes, save-image) renders here and is blitted into its own 2D canvas.
+  let SH = null, LOST = false, FAIL = false;
+  const onLost = e => { e.preventDefault(); LOST = true; GLS("webglcontextlost → 2D for this session", 1); try { g.PhotoStage && (g.PhotoStage.mode = "canvas"); setTimeout(() => { try { g.__agQueue && g.__agQueue(); } catch (x) {} }, 0); } catch (x) {} };
+  function shared() { if (!SH) { SH = document.createElement("canvas"); SH.addEventListener("webglcontextlost", onLost, false); } return SH; }
+  function release() { if (!IOS || !SH) return; const c = SH; SH = null; c.removeEventListener("webglcontextlost", onLost, false);
+    try { const gl = c._pr && c._pr.gl, x = gl && gl.getExtension("WEBGL_lose_context"); if (x && !gl.isContextLost()) x.loseContext(); } catch (e) {} c.width = c.height = 1; }
   function render(canvas, P) {
-    const st = setup(canvas); if (!st) return false;
+    if (!IOS || canvas === SH) return renderGL(canvas, P);
+    if (LOST || FAIL || !GLOK) return false;
+    const s = shared(), Q = Object.assign({}, P, { w: P.w || canvas.clientWidth || 600, h: P.h || canvas.clientHeight || 340, __tgt: canvas });
+    if (!renderGL(s, Q)) { if (s._pr === null) FAIL = true; return false; }
+    const gl = s._pr && s._pr.gl; if (!gl || gl.isContextLost()) { LOST = true; return false; }
+    if (canvas.width !== s.width || canvas.height !== s.height) { canvas.width = s.width; canvas.height = s.height; }
+    const c2 = canvas.getContext("2d"); if (!c2) return false; c2.setTransform(1, 0, 0, 1, 0, 0); c2.drawImage(s, 0, 0); return true;
+  }
+  function renderGL(canvas, P) {
+    const st = setup(canvas); if (!st) return false; if (st.gl.isContextLost()) return false;
     const { gl, pr, U } = st;
-    const dpr = P.w ? 1 : Math.min(window.devicePixelRatio || 1, P.dprCap || 2), sc = P.lq ? 0.42 : (P.scale || 1);
+    const dpr = P.w ? 1 : Math.min(window.devicePixelRatio || 1, P.dprCap || 2), sc = Math.min(P.lq ? 0.42 : (P.scale || 1), IOS && !P.full ? 0.7 : 9);   // ios-light: render-scale cap 0.7 at DPR 1 on iPhone
     const W = P.w || canvas.clientWidth || 600, H = P.h || canvas.clientHeight || 340;
     const w = Math.max(64, Math.round(W * dpr * sc)), h = Math.max(48, Math.round(H * dpr * sc));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
@@ -1372,7 +1413,7 @@ void main(){
     gl.uniform1f(U.uWater, P.water ? 1 : 0); gl.uniform1f(U.uPier, P.pier ? 1 : 0); gl.uniform1f(U.uShore, P.shore || 0); gl.uniform1f(U.uHills, P.hills || 0); if (U.uCity) gl.uniform1f(U.uCity, P.city || 0); if (U.uBridge) gl.uniform1f(U.uBridge, P.bridge || 0); { const G = P.ground || {}; if (U.uGnd) gl.uniform4f(U.uGnd, G.near || 0, G.nearD || 0, G.far || 0, G.land ? 1 : 0); if (U.uFS) gl.uniform4f(U.uFS, G.d || 0, G.th || 0, G.town || 0, G.dune || 0); if (U.uMarsh) gl.uniform2f(U.uMarsh, G.marsh || 0, G.swamp ? 1 : 0); if (U.uReg) { const R = G.reg || [0, 0, 0]; gl.uniform4f(U.uReg, R[0], R[1], R[2] || 0, 0); } if (U.uFSv) gl.uniform4f(U.uFSv, G.dl != null ? G.dl : (G.d || 0), G.dr != null ? G.dr : (G.d || 0), G.a0 != null ? G.a0 : -9, G.a1 != null ? G.a1 : 9); }
     gl.uniform1f(U.uCamH, P.heroCam || P.camH || 0.002);
     const cam = camera(P, W, H), vfov = cam.vfov; P.hz = cam.hz; P.vfov = vfov;   // d24u: horizon line shared with the 2D overlays (storm towers)
-    gl.uniform1f(U.uFov, vfov * d2r); gl.uniform1f(U.uPitch, cam.pitch); if (canvas && canvas.id === "pv") window.__agCam = { pitch: cam.pitch, vfov: vfov, fovMul: (P && P.fovMul) || 1, hz: cam.hz, W: W, H: H }; if (U.uYaw) gl.uniform1f(U.uYaw, (P.lookYaw || 0) * d2r);
+    gl.uniform1f(U.uFov, vfov * d2r); gl.uniform1f(U.uPitch, cam.pitch); if ((P.__tgt || canvas) && (P.__tgt || canvas).id === "pv") window.__agCam = { pitch: cam.pitch, vfov: vfov, fovMul: (P && P.fovMul) || 1, hz: cam.hz, W: W, H: H }; if (U.uYaw) gl.uniform1f(U.uYaw, (P.lookYaw || 0) * d2r);
     gl.uniform2f(U.uSeed, P.seed * 977 % 500, P.seed * 613 % 500); gl.uniform1f(U.uWind, P.wind || 0);
     gl.uniform1f(U.uLQ, P.lq ? 1 : 0); gl.uniform1f(U.uDog, P.dog || 0); if (U.uRays) gl.uniform1f(U.uRays, P.rays || 0); gl.uniform1f(U.uPixScale, 1);
     gl.uniform1f(U.uTwi, Math.max(0, Math.min(1, (1.5 - P.elev) / 3)) * Math.max(0, Math.min(1, (P.elev + 8) / 3)) * (1 - clamp(P.gray || 0))); gl.uniform1f(U.uGrainT, P.grain || 0.37);
@@ -1384,7 +1425,9 @@ void main(){
     gl.uniform1f(U.uMeter, 0);
     const ovc = clamp((Math.max(P.mid, P.low, P.high * 0.6) - 0.5) / 0.45), gy = clamp(P.gray || 0);
     if (U.uOvcT) gl.uniform3fv(U.uOvcT, ovcTint(P.elev));
-    const ex = P.expo != null ? P.expo : metered(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    if (IOS && !P.mq && P.expo == null) P = Object.assign({}, P, { mq: "ios:" + [P.seed, P.high, P.mid, P.low, P.water ? 1 : 0, P.surf ? 1 : 0].join(":"), mqStep: 0 });   // ios-light: never a per-frame meter
+    let ex = P.expo != null ? P.expo : metered(gl, U, w, h, P) * (1 - 0.3 * ovc * (1 - gy)) * (1 + gy * (0.15 - 0.4 * clamp((2 - P.elev) / 6)));   // d22: overcast exposed bright, not moody-dark
+    if (!(ex > 0) || !isFinite(ex)) ex = render.lastExpo > 0 && isFinite(render.lastExpo) ? render.lastExpo : autoExpo(P);   // NaN/0 exposure = black sky: keep the last good one
     gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); gl.uniform1f(U.uMeter, 0); gl.uniform1f(U.uExpo, ex); if (U.uEV) gl.uniform1f(U.uEV, P.ev != null ? P.ev : (g.__agEV || 0)); if (U.uCon) { const C = P.con || {}; gl.uniform4f(U.uCon, C.pers || 0, C.short || 0, C.ang != null ? C.ang : 0.6, C.spread || 0); if (U.uConW) { const W = C.w; gl.uniform4f(U.uConW, W ? W.dx : 0, W ? W.dz : 0, W ? W.r0 : -1, W ? W.r1 : -1); } }
     if (st.first) GLS("first drawArrays", 1); else GLS("draw");
     gl.drawArrays(gl.TRIANGLES, 0, 3); if (st.first) { st.first = false; GLS("first draw done", 1); }
@@ -1446,8 +1489,11 @@ void main(){
     const pitch = (vfov * (P.hero && P.surf ? 0.04 : P.surf > 1.2 ? 0.09 : 0.17)) * d2r * (P.fovMul || 1) / Math.max(0.2, P.fovMul || 1) + (P.lookPitch || 0) * d2r;
     const camKm = P.heroCam || P.camH || 0.002, dip = Math.sqrt(2 * camKm / 6371);
     return { vfov, pitch, hz: 0.5 + (Math.tan(pitch) + dip / Math.cos(pitch)) / (2 * Math.tan(vfov * d2r / 2)) }; }
-  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, supported: () => { if (!GLOK) return false;   // gl-defer: was a NEW WebGL2 context on every call (PhotoStage.live() runs per frame) — now probed once, released
+  g.Photoreal = { camera, render, meter, setup, autoExpo, hash, supported: () => { if (!GLOK) return false; if (IOS) return !LOST && !FAIL;   // ios-light: no probe context — decided by the one shared context   // gl-defer: was a NEW WebGL2 context on every call (PhotoStage.live() runs per frame) — now probed once, released
       if (SUP === undefined) { GLS("probe webgl2 support", 1); try { const c = document.createElement("canvas").getContext("webgl2"); SUP = !!c; const x = c && c.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); } catch (e) { SUP = false; } }
       return SUP; },
-    enableGL: () => { GLOK = true; }, get glOn() { return GLOK; } };
+    enableGL: () => { GLOK = true; }, get glOn() { return GLOK; }, isIOS: IOS, release, get lost() { return LOST; }, get sharedCanvas() { return SH; } };
+  g.AG_DEVICE = IOS ? "ios" : "full";
+  try { const tag = () => { document.querySelectorAll(".ag-build").forEach(el => { if (!/·\s*(iOS light|full 3D)/.test(el.textContent)) el.textContent += IOS ? " · iOS light" : " · full 3D"; }); };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", tag); else tag(); } catch (e) {}
 })(window);

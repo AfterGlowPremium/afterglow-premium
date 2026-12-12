@@ -478,6 +478,38 @@
   // renderer is destroyed when a spot opens and rebuilt ~300 ms after it closes; black output is detected and retried 3x, then a 2D sky fallback.
   function hmDrop() { if (HM.off) { relGL(HM.off); HM.off = null; } }
   function heroMovie(b) {
+    // ios-light (d28zzq): iPhone/iPad keep the map page WebGL-free (static 2D frame); desktop/Android get the animated 3D hero back —
+    // safe now because Photoreal.supported() is probed once (no per-frame context) and the hero meters once per 2° of sun elevation (mqStep 2).
+    if (!(window.Photoreal && Photoreal.isIOS === false)) { heroStatic(b); return; }
+    if (Photoreal.enableGL) Photoreal.enableGL();
+    HM.b = b; const cv = document.getElementById("hero-cv"); if (!cv || !window.PhotoStage) return; HM.fails = 0; HM.twoD = false; hmDrop();
+    if (HM.io) { HM.io.disconnect(); HM.io = null; } HM.paused = false;
+    const T = b.ev.timing, a0 = RISE ? (T.civilEnd || T.sunset - 1800) : (T.golden || T.sunset - 2700), a1 = RISE ? (T.golden || T.sunset + 2700) : (T.civilEnd || T.glowEnd || T.sunset + 1800);
+    const t0 = Math.min(a0, a1), t1 = Math.max(a0, a1), DUR = 14000; let last = 0, n = 0; const start = performance.now();
+    const fr = now => { HM.raf = 0; if (HM.b !== b || !document.body.contains(cv)) return;
+      if (document.body.classList.contains("detail-open")) { hmDrop(); return; }
+      if (document.hidden || HM.paused) return;
+      HM.raf = requestAnimationFrame(fr); if (now - last < 80) return;
+      { const r = cv.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight || !r.width) { hmDrop(); return; } }   // off-screen: keep ticking cheaply, no drawing
+      last = now;
+      const f = ((now - start) % DUR) / DUR, tt = t0 + (t1 - t0) * f, dpr = Math.min(1.5, window.devicePixelRatio || 1), W = Math.max(64, Math.round(cv.clientWidth * dpr)), H = Math.max(40, Math.round(cv.clientHeight * dpr));
+      if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+      const c2 = cv.getContext("2d");
+      try {
+        if (HM.twoD || !PhotoStage.live()) { const tmp = HM.tmp || (HM.tmp = document.createElement("canvas")); tmp.width = W; tmp.height = H; Preview.draw(tmp, b.spot, b.ev, tt); c2.drawImage(tmp, 0, 0, W, H); }
+        else {
+          if (!HM.off) { HM.off = document.createElement("canvas"); }
+          const off = HM.off; PhotoStage.draw(off, b.spot, b.ev, tt, { w: Math.round(W / 1.6), h: Math.round(H / 1.6), fast: 1, mq: "h:" + b.spot.id + ":" + b.ev.tSet, mqStep: 2 });
+          const g = off._pr && off._pr.gl; if (!g || g.isContextLost()) throw new Error("ctx");
+          c2.drawImage(off, 0, 0, W, H);
+          if (++n % 25 === 1) { const d = c2.getImageData(W >> 1, H >> 2, 4, 4).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2]; if (s / 48 < 4) throw new Error("black"); else HM.fails = 0; }
+        }
+      } catch (e) { hmDrop(); if (++HM.fails >= 3) HM.twoD = true; }
+      const el = document.getElementById("hero-t"); if (el) el.textContent = fmtTime(tt, b.tz); };
+    const go = () => { if (!HM.raf) HM.raf = requestAnimationFrame(fr); };
+    HM.go = go; setTimeout(go, 600); clearInterval(HM.wd); HM.wd = setInterval(go, 1500);   // watchdog: restart the loop if anything stopped it
+  }
+  function heroStatic(b) {
     // gl-defer: the map page never touches WebGL (iPhone froze on the map whenever WebGL ran there, even with the hero loop off).
     // The hero card shows ONE static 2D frame of tonight's event; the live 3D sky starts only when a spot view opens.
     HM.b = b; const cv = document.getElementById("hero-cv"); if (!cv || !window.Preview) return; hmDrop();
@@ -1007,7 +1039,7 @@
     const box = $("#satread"); if (!box) return;
     box.innerHTML = res.error ? `<p>${res.error}</p>` : `<ul>${res.text.map(t => `<li>${t}</li>`).join("")}</ul><div class="fine">Sampled from GOES-19 (GOES-East) ABI band 2 (visible, 0.64 µm), band 4 (cirrus, 1.37 µm) and band 13 (clean IR, 10.3 µm) at ${new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(res.when)}. Pixel-color heuristics, not calibrated retrievals.</div>`;
   }
-  function closeDetail() { try { document.querySelectorAll("#detail canvas").forEach(c => relGL(c)); } catch (e) {} hmDrop(); HM.fails = 0; HM.twoD = false; setTimeout(() => HM.go && HM.go(), 300); { let AW = window.AGWind; try { AW = AW || (window.parent !== window && window.parent.AGWind); } catch (e) {} if (AW) AW.set(0, false); } if (window.__agAnim && window.__agAnim.id) { cancelAnimationFrame(window.__agAnim.id); window.__agAnim.id = 0; } state.spot = null; $("#detail").classList.remove("open"); document.body.classList.remove("detail-open"); Object.keys(markers).forEach(k => { const ic = markers[k]._icon; if (ic) ic.classList.remove("sel"); }); if (isDesk()) setTimeout(() => map.invalidateSize({ pan: false }), 480); }
+  function closeDetail() { try { document.querySelectorAll("#detail canvas").forEach(c => relGL(c)); } catch (e) {} try { window.Photoreal && Photoreal.release && Photoreal.release(); } catch (e) {} hmDrop(); HM.fails = 0; HM.twoD = false; setTimeout(() => HM.go && HM.go(), 300); { let AW = window.AGWind; try { AW = AW || (window.parent !== window && window.parent.AGWind); } catch (e) {} if (AW) AW.set(0, false); } if (window.__agAnim && window.__agAnim.id) { cancelAnimationFrame(window.__agAnim.id); window.__agAnim.id = 0; } state.spot = null; $("#detail").classList.remove("open"); document.body.classList.remove("detail-open"); Object.keys(markers).forEach(k => { const ic = markers[k]._icon; if (ic) ic.classList.remove("sel"); }); if (isDesk()) setTimeout(() => map.invalidateSize({ pan: false }), 480); }
   $("#detail-close").addEventListener("click", closeDetail);
   $("#scrim").addEventListener("click", closeDetail);
   document.addEventListener("keydown", e => { if (e.key !== "Escape") return; 
